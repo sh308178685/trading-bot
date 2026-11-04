@@ -261,6 +261,14 @@ class MartinBot:
             self._safe_float(self.config.get('strong_trend_max_pullback_pct', 0.0015), 0.0015),
             0.0,
         )
+        self.strong_trend_short_max_rsi = self._safe_float(
+            self.config.get('strong_trend_short_max_rsi', 42.0),
+            42.0,
+        )
+        self.strong_trend_long_min_rsi = self._safe_float(
+            self.config.get('strong_trend_long_min_rsi', 58.0),
+            58.0,
+        )
         self.keep_pending_entry_on_stretched = bool(
             self.config.get('keep_pending_entry_on_stretched', True)
         )
@@ -5308,9 +5316,9 @@ class MartinBot:
             return False
         rsi = self._safe_float(trend_context.get('rsi'), 0.0)
         if rsi > 0:
-            if desired_signal == 'SHORT' and rsi > 42.0:
+            if desired_signal == 'SHORT' and rsi > self.strong_trend_short_max_rsi:
                 return False
-            if desired_signal == 'LONG' and rsi < 58.0:
+            if desired_signal == 'LONG' and rsi < self.strong_trend_long_min_rsi:
                 return False
         adx_series = trend_context.get('adx_series') or []
         if len(adx_series) >= 2:
