@@ -6,13 +6,17 @@ counts.  This adapter keeps that exchange-specific detail out of the strategy.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import threading
+import time
 from copy import deepcopy
 from decimal import Decimal, ROUND_DOWN
 from typing import Any
 
 import ccxt
+import websockets
 
 from .base import ExchangeAdapter
 
@@ -73,6 +77,221 @@ def _is_finished_order_lookup_error(exc: Exception) -> bool:
     }
 
 
+class GateWebSocketClient:
+    """Gate USDT 合约公共行情 WebSocket 客户端（futures.tickers）。
+
+    只订阅公共 ticker（last/mark 价），供 WS 实时风控（0.25s 级激活/止损检查）使用；
+    私有通道不接入，仓位/挂单继续走 REST，与既有行为一致。
+    接口对齐 BitgetWebSocketClient（enabled/start/stop/snapshot/is_fresh/get_ticker），
+    ticker 负载同时携带 lastPr（Bitget 口径，bot 的 _live_price_from_ws 直接读）与 last。
+    """
+
+    def __init__(self, config: dict[str, Any]):
+        self.config = config
+        self.enabled = bool(config.get("wsEnabled", False))
+        self.symbol = str(config.get("symbol", "ETH/USDT:USDT"))
+        self.inst_id = self.symbol.split(":")[0].replace("/", "_")
+        self.fresh_seconds = float(config.get("wsFreshSeconds", 15))
+        self.reconnect_delay = float(config.get("wsReconnectDelay", 3))
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._started = False
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._connection: Any = None
+        self._url = f"wss://fx-ws.gateio.ws/v4/ws/{str(config.get('settleCoin', 'USDT')).lower()}"
+        self._ticker: dict[str, dict[str, Any]] = {}
+        self._status: dict[str, Any] = {
+            "enabled": self.enabled,
+            "transport": "websocket",
+            "symbol": self.symbol,
+            "inst_id": self.inst_id,
+            "started": False,
+            "public": self._make_channel_status(),
+            "private": self._make_channel_status(),
+        }
+
+    def _make_channel_status(self) -> dict[str, Any]:
+        return {
+            "connected": False,
+            "last_message_at": None,
+            "last_pong_at": None,
+            "last_error": None,
+            "subscriptions": [],
+            "reconnects": 0,
+        }
+
+    def start(self) -> None:
+        if not self.enabled or self._started:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._thread_main, name="gate-ws", daemon=True)
+        self._thread.start()
+        self._started = True
+        with self._lock:
+            self._status["started"] = True
+
+    def stop(self) -> None:
+        if not self._started:
+            return
+        self._stop_event.set()
+        if self._loop is not None:
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self._close_connection(), self._loop).result(timeout=5)
+            for task in list(self._tasks):
+                task.cancel()
+            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5)
+        self._thread = None
+        self._loop = None
+        self._tasks = []
+        self._started = False
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return deepcopy(self._status)
+
+    def is_fresh(self, channel: str) -> bool:
+        last_message = self.snapshot().get(channel, {}).get("last_message_at")
+        if not last_message:
+            return False
+        return (time.time() - last_message) <= self.fresh_seconds
+
+    def get_ticker(self, inst_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            payload = self._ticker.get(inst_id)
+            return deepcopy(payload) if payload else None
+
+    def _touch(self, channel: str = "public") -> None:
+        with self._lock:
+            self._status[channel]["last_message_at"] = time.time()
+
+    def _set_channel_state(
+        self,
+        channel: str,
+        connected: bool | None = None,
+        last_error: str | None = None,
+        bump_reconnect: bool = False,
+    ) -> None:
+        with self._lock:
+            state = self._status[channel]
+            if connected is not None:
+                state["connected"] = connected
+            if last_error is not None:
+                state["last_error"] = last_error
+            if bump_reconnect:
+                state["reconnects"] = int(state.get("reconnects", 0)) + 1
+
+    def _thread_main(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        self._tasks = [self._loop.create_task(self._connection_worker())]
+        try:
+            self._loop.run_forever()
+        finally:
+            with contextlib.suppress(Exception):
+                self._loop.run_until_complete(self._close_connection())
+                self._loop.run_until_complete(asyncio.sleep(0.05))
+            pending = asyncio.all_tasks(self._loop)
+            for task in pending:
+                task.cancel()
+            with contextlib.suppress(Exception):
+                self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                self._loop.run_until_complete(asyncio.sleep(0.05))
+            self._loop.close()
+
+    async def _close_connection(self) -> None:
+        if self._connection is not None:
+            with contextlib.suppress(Exception):
+                await self._connection.close()
+            self._connection = None
+
+    async def _connection_worker(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                async with websockets.connect(
+                    self._url, ping_interval=None, close_timeout=5, open_timeout=10
+                ) as websocket:
+                    self._connection = websocket
+                    self._set_channel_state("public", connected=True, last_error=None, bump_reconnect=True)
+                    with self._lock:
+                        self._status["public"]["subscriptions"] = [f"futures.tickers:{self.inst_id}"]
+                    await self._subscribe(websocket)
+                    ping_task = asyncio.create_task(self._ping_loop(websocket))
+                    try:
+                        async for raw_message in websocket:
+                            if self._stop_event.is_set():
+                                break
+                            self._handle_raw_message(raw_message)
+                    finally:
+                        ping_task.cancel()
+                        with contextlib.suppress(Exception):
+                            await ping_task
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                self._set_channel_state("public", connected=False, last_error=str(exc))
+                if self._stop_event.is_set():
+                    break
+                await asyncio.sleep(self.reconnect_delay)
+            finally:
+                self._connection = None
+                self._set_channel_state("public", connected=False)
+
+    async def _subscribe(self, websocket: Any) -> None:
+        payload = {
+            "time": int(time.time()),
+            "channel": "futures.tickers",
+            "event": "subscribe",
+            "payload": [self.inst_id],
+        }
+        await websocket.send(json.dumps(payload))
+
+    async def _ping_loop(self, websocket: Any) -> None:
+        while not self._stop_event.is_set():
+            await asyncio.sleep(15)
+            await websocket.send(json.dumps({"time": int(time.time()), "channel": "futures.ping"}))
+            self._touch("public")
+
+    def _handle_raw_message(self, raw_message: Any) -> None:
+        try:
+            data = json.loads(raw_message)
+        except (TypeError, ValueError):
+            return
+        channel = str(data.get("channel") or "")
+        if channel == "futures.pong":
+            with self._lock:
+                self._status["public"]["last_pong_at"] = time.time()
+            return
+        if channel != "futures.tickers":
+            return
+        event = str(data.get("event") or "")
+        result = data.get("result")
+        if event not in ("update", "subscribe"):
+            return
+        rows = result if isinstance(result, list) else [result]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            contract = str(row.get("contract") or "")
+            if not contract:
+                continue
+            last = _number(row.get("last"))
+            ticker = {
+                "instId": contract,
+                "lastPr": last,
+                "last": last,
+                "markPx": _number(row.get("mark_price")),
+                "fundingRate": _number(row.get("funding_rate")),
+                "changePct": _number(row.get("change_percentage")),
+            }
+            with self._lock:
+                self._ticker[contract] = ticker
+        self._touch("public")
+
+
 class GateExchangeAdapter(ExchangeAdapter):
     """REST adapter for Gate API v4 USDT perpetual futures."""
 
@@ -86,6 +305,17 @@ class GateExchangeAdapter(ExchangeAdapter):
             self.margin_mode = "cross"
         self.rest = self._create_rest_client()
         self._markets: dict[str, dict[str, Any]] = {}
+        # WS 公共行情（futures.tickers）：wsEnabled 开启时自动启动，供实时风控用
+        self.inst_id = self.symbol.split(":")[0].replace("/", "_")
+        self.ws = GateWebSocketClient(config)
+        if self.ws.enabled:
+            self.ws.start()
+
+    def start(self) -> None:
+        self.ws.start()
+
+    def stop(self) -> None:
+        self.ws.stop()
 
     @property
     def name(self) -> str:
@@ -117,7 +347,9 @@ class GateExchangeAdapter(ExchangeAdapter):
             self.rest.close()
 
     def ws_status(self) -> dict[str, Any]:
-        return {"enabled": False, "transport": "rest", "exchange": self.name}
+        status = self.ws.snapshot()
+        status["exchange"] = self.name
+        return status
 
     def load_markets(self, reload: bool = False, params: dict[str, Any] | None = None):
         if reload or not self.rest.markets:
@@ -391,7 +623,9 @@ class GateExchangeAdapter(ExchangeAdapter):
             f"Gate client order {expected_client_oid} was not found"
         )
 
-    def create_trigger_order(self, symbol: str, side: str, amount: float, trigger_price: float, price: float | None = None, trigger_type: str = "mark_price", order_type: str = "limit", params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def create_trigger_order(self, symbol: str, side: str, amount: float, trigger_price: float, price: float | None = None, trigger_type: str = "mark_price", order_type: str = "limit", params: dict[str, Any] | None = None, trigger_direction: str = "stop") -> dict[str, Any]:
+        # trigger_direction: "stop" -> stopLossPrice（止损方向触发）；
+        # "take_profit" -> takeProfitPrice（止盈方向触发：buy 在价格≤触发价时触发，sell 在价格≥触发价时触发）
         options = {"settle": self.settle, "price_type": {"last_price": 0, "mark_price": 1, "index_price": 2}.get(trigger_type, 1)}
         options.update(params or {})
         unified_client_oid = options.pop("clientOrderId", "")
@@ -408,13 +642,18 @@ class GateExchangeAdapter(ExchangeAdapter):
             options["text"] = client_oid
         self.rest.load_unified_status()
         market = self.rest.market(symbol)
+        trigger_param = (
+            {"takeProfitPrice": trigger_price}
+            if str(trigger_direction).lower() in {"take_profit", "takeprofit", "tp"}
+            else {"stopLossPrice": trigger_price}
+        )
         request = self.rest.create_order_request(
             symbol,
             order_type,
             side,
             self._contracts(symbol, amount),
             price,
-            {**options, "stopLossPrice": trigger_price},
+            {**options, **trigger_param},
         )
         initial = request.get("initial")
         if not isinstance(initial, dict):
@@ -444,6 +683,23 @@ class GateExchangeAdapter(ExchangeAdapter):
         if client_oid and not mapped.get("clientOrderId"):
             mapped["clientOrderId"] = client_oid
         return mapped
+
+    def place_position_take_profit(self, symbol: str, hold_side: str, trigger_price: float, trigger_type: str = "last_price", execute_price: float | None = 0.0, client_oid: str | None = None) -> dict[str, Any]:
+        """持仓止盈方向的条件单（reduce-only，触发后市价平仓）。
+
+        short 持仓 -> buy 触发价低于现价（价格 ≤ 触发价时触发）；
+        long 持仓 -> sell 触发价高于现价（价格 ≥ 触发价时触发）。
+        用于插针预挂：交易所侧 tick 级监听，不依赖本地轮询。
+        """
+        positions = self.fetch_positions([symbol])
+        position = next((row for row in positions if _number(row.get("contracts")) > 0 and row.get("side") == hold_side), None)
+        if not position:
+            raise RuntimeError("Cannot place Gate take profit without an active position")
+        side = "sell" if hold_side == "long" else "buy"
+        options: dict[str, Any] = {"reduceOnly": True}
+        if client_oid:
+            options["clientOrderId"] = client_oid
+        return self.create_trigger_order(symbol, side, _number(position["contracts"]), trigger_price, execute_price or None, trigger_type, "market" if not execute_price else "limit", options, trigger_direction="take_profit")
 
     def place_position_stop_loss(self, symbol: str, hold_side: str, trigger_price: float, trigger_type: str = "mark_price", execute_price: float | None = 0.0, client_oid: str | None = None) -> dict[str, Any]:
         positions = self.fetch_positions([symbol])
