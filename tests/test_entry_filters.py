@@ -1,3 +1,4 @@
+import shutil
 """首仓入场过滤单元测试：RSI 极端过滤 + 同方向重入冷却。
 
 场景：
@@ -199,6 +200,1078 @@ class ZoneWidenedTests(unittest.TestCase):
         bot = self._gate_bot(0.75)
         res = bot._sr_entry_gate_check('short', TREND_DOWN_SHORT, bot.find_support_resistance())
         self.assertTrue(res['blocked'])
+
+
+
+
+class Round11AntiTrapTests(unittest.TestCase):
+    """2026-11-14 晚间 67245 多单复盘回归测试。"""
+
+    def test_wave_reset_blocks_immediate_reentry_inside_ema_band(self):
+        bot = make_filter_bot(
+            wave_reset_enabled=True,
+            fast_ema_period=20,
+            wave_reset_pullback_atr_multiplier=0.75,
+            wave_reset_min_pullback_sec=180.0,
+            wave_reset_retrace_atr_multiplier=0.45,
+            v_reversal_gate_enabled=False,
+        )
+        bot._last_cycle_side = 'long'
+        bot._last_cycle_exit_price = 67285.2
+        bot._last_cycle_end_ts = time.time() - 2.0  # 刚平仓 2 秒
+        ctx = {
+            'market_state': 'TREND_UP',
+            'signal': 'LONG',
+            'price': 67271.9,
+            'ema_fast': 67233.26,
+            'atr': 90.0,
+            'rsi': 55.0,
+        }
+        res = bot._wave_reset_gate_check('long', ctx)
+        self.assertTrue(res['blocked'])
+        self.assertEqual(bot._last_cycle_exit_price, 67285.2)
+
+        # 3分钟后且真正回踩到 EMA20 或回撤 >= 0.45*ATR 时放行
+        bot._last_cycle_end_ts = time.time() - 240.0
+        ctx_retrace = dict(ctx, price=67233.0)
+        res_ok = bot._wave_reset_gate_check('long', ctx_retrace)
+        self.assertFalse(res_ok['blocked'])
+        self.assertEqual(bot._last_cycle_exit_price, 0.0)
+
+    def test_htf_trend_gate_blocks_5m_long_under_1h_bear_trend(self):
+        bot = make_filter_bot(
+            htf_trend_gate_enabled=True,
+            htf_trend_gate_atr_buffer=0.15,
+            fast_ema_period=20,
+            slow_ema_period=50,
+        )
+        # 构造 1h 持续下跌行情（EMA20 < EMA50，且当前价低于 1h EMA20）
+        closes = [70000.0 - i * 45.0 for i in range(70)]
+        df_1h = make_ohlcv_df(closes)
+        bot.fetch_ohlcv_df = lambda timeframe=None, limit=100: df_1h.copy()
+        ctx = {'market_state': 'TREND_UP', 'signal': 'LONG', 'price': closes[-1]}
+        res = bot._htf_trend_gate_check('long', ctx)
+        self.assertTrue(res['blocked'])
+        self.assertIn('空头压制', res['reason'])
+
+    def test_phase2_counter_trend_lowers_activation_threshold(self):
+        bot = make_filter_bot(
+            fee_rate=0.0005,
+            leverage=3,
+            trailing_activation_min_pct=0.0045,
+            protective_stop_min_profit_pct=0.005,
+            trailing_activation_max_pct=0.0075,
+            trailing_drawdown_min_ratio=0.10,
+            trailing_activation_layer_multipliers=[1.0, 0.9, 0.8, 0.7],
+            trailing_drawdown_layer_multipliers=[1.0, 0.92, 0.84, 0.76],
+            phase2_trailing_activation_min_pct=0.0032,
+        )
+        act, trail = bot._dynamic_tp_values(
+            adx=53.7,
+            volatility_pct=0.0042,
+            layer=3,
+            counter_trend=True,
+            phase='PHASE2',
+        )
+        self.assertAlmostEqual(act, 0.0032)
+        self.assertLessEqual(trail, 0.16)
+
+
+class Round12HtfStructureFallbackTests(unittest.TestCase):
+    """2026-11-15 多周期结构自动升维（5m -> 1h -> 4h -> 1d -> 3d）回归测试。"""
+
+    def test_structure_timeframes_cascade_up_to_3d(self):
+        bot = make_filter_bot(
+            timeframe='5m',
+            sr_timeframe='1h',
+            sr_fallback_timeframes=['4h', '1d', '3d'],
+        )
+        self.assertEqual(bot._structure_timeframes_for_layer(1), ['1h', '4h', '1d', '3d'])
+        self.assertEqual(bot._structure_timeframes_for_layer(2), ['5m', '1h', '4h', '1d', '3d'])
+        self.assertEqual(bot._structure_timeframes_for_layer(5), ['1h', '4h', '1d', '3d'])
+
+    def test_select_structure_cascades_to_3d_when_small_tfs_lack_deep_support(self):
+        bot = make_filter_bot(
+            timeframe='5m',
+            sr_timeframe='1h',
+            sr_fallback_timeframes=['4h', '1d', '3d'],
+            level_offset_pct=0.0004,
+            structure_refresh_threshold=0.008,
+        )
+        bot.state = types.SimpleNamespace(symbol='BTC/USDT:USDT', last_fill_price=0.0, last_fill_price_source='', last_fill_order_id='', unresolved_fill_order_id='', position_side='long')
+        bot.state.last_fill_price = 63634.9
+        bot.state.last_fill_price_source = 'trade_history'
+        bot.state.last_fill_order_id = 'ord-l4'
+        bot.state.unresolved_fill_order_id = ''
+        bot._phase_config = lambda phase=None: {'layer_min_gap_pct': 0.02}
+
+        sr_map = {
+            '5m': {'timeframe': '5m', 'support': [62600.0], 'resistance': [], 'atr': 120.0},
+            '1h': {'timeframe': '1h', 'support': [62671.0], 'resistance': [], 'atr': 420.0},
+            '4h': {'timeframe': '4h', 'support': [], 'resistance': [], 'atr': 950.0},
+            '1d': {'timeframe': '1d', 'support': [62507.6], 'resistance': [], 'atr': 2100.0},
+            '3d': {'timeframe': '3d', 'support': [62507.6, 62235.2, 59902.0, 59100.1], 'resistance': [], 'atr': 3800.0},
+        }
+        bot.find_support_resistance = lambda timeframe=None, **kw: sr_map.get(str(timeframe))
+
+        price, sr = bot._select_structure_entry_price(
+            'long',
+            layer_num=5,
+            current_price=62900.0,
+            avg_price=65415.12,
+            phase='PHASE2',
+        )
+        self.assertIsNotNone(price)
+        self.assertEqual(sr['timeframe'], '3d')
+        self.assertAlmostEqual(price, 59902.0 * 1.0004, places=2)
+
+    def test_stabilize_does_not_keep_old_midair_atr_order_over_htf_structure(self):
+        bot = make_filter_bot(
+            timeframe='5m',
+            sr_timeframe='1h',
+            structure_refresh_threshold=0.008,
+            leverage=3,
+        )
+        bot._price_to_precision = lambda p: round(float(p), 1)
+        bot._normalize_amount = lambda a: round(float(a), 4)
+        plan = {
+            'side': 'long',
+            'order_side': 'buy',
+            'amount': 0.0014,
+            'entry_price': 59925.9,
+            'execute_price': 59925.9,
+            'trigger_price': 0.0,
+            'avg_price': 65415.12,
+            'source': 'STRUCTURE',
+            'sr': {'timeframe': '3d', 'support': [59902.0]},
+        }
+        bot.state = types.SimpleNamespace(symbol='BTC/USDT:USDT', last_fill_price=0.0, last_fill_price_source='', last_fill_order_id='', unresolved_fill_order_id='', position_side='long')
+        bot.state.position_side = 'long'
+        existing_orders = [{'side': 'buy', 'price': 61407.6, 'amount': 0.0014, 'type': 'limit'}]
+        res = bot._stabilize_plan_with_existing_entry(plan, existing_orders, current_price=62900.0)
+        self.assertEqual(res['execute_price'], 59925.9)
+        self.assertFalse(res.get('sticky_existing_price', False))
+
+
+class Round13VolumeAndDerivativesFlowTests(unittest.TestCase):
+    """2026-11-15 1w周线保底 + RVOL量能门 + Gate衍生品(Taker LSR/OI/资金费率/盘口)流向门回归测试。"""
+
+    def test_structure_timeframes_include_1w_ultimate_fallback(self):
+        bot = make_filter_bot(
+            timeframe='5m',
+            sr_timeframe='1h',
+            sr_fallback_timeframes=['4h', '1d', '3d', '1w'],
+        )
+        self.assertEqual(bot._structure_timeframes_for_layer(2), ['5m', '1h', '4h', '1d', '3d', '1w'])
+        self.assertEqual(bot._structure_timeframes_for_layer(5), ['1h', '4h', '1d', '3d', '1w'])
+
+    def test_volume_flow_gate_blocks_low_rvol_and_weak_directional_volume(self):
+        bot = make_filter_bot(
+            volume_flow_gate_enabled=True,
+            volume_gate_min_rvol=0.65,
+            volume_gate_directional_min_ratio=0.80,
+        )
+        # 1) RVOL < 0.65 缩量假突破直接拦截
+        ctx_low_rvol = {
+            'market_state': 'TREND_UP',
+            'signal': 'LONG',
+            'rvol': 0.52,
+            'up_vol_sum': 500.0,
+            'down_vol_sum': 400.0,
+        }
+        res1 = bot._volume_flow_gate_check('long', ctx_low_rvol)
+        self.assertTrue(res1['blocked'])
+        self.assertIn('RVOL=0.52', res1['reason'])
+
+        # 2) RVOL 虽过 0.65 但 < 1.05，且阳线量远小于阴线量（缩量反抽诱多）拦截
+        ctx_weak_up = {
+            'market_state': 'TREND_UP',
+            'signal': 'LONG',
+            'rvol': 0.82,
+            'up_vol_sum': 300.0,
+            'down_vol_sum': 600.0,
+        }
+        res2 = bot._volume_flow_gate_check('long', ctx_weak_up)
+        self.assertTrue(res2['blocked'])
+        self.assertIn('缩量反抽诱多', res2['reason'])
+
+        # 3) 放量真突破放行
+        ctx_strong = {
+            'market_state': 'TREND_UP',
+            'signal': 'LONG',
+            'rvol': 1.35,
+            'up_vol_sum': 900.0,
+            'down_vol_sum': 400.0,
+        }
+        res3 = bot._volume_flow_gate_check('long', ctx_strong)
+        self.assertFalse(res3['blocked'])
+
+    def test_derivatives_flow_gate_blocks_short_covering_and_adverse_taker_flow(self):
+        bot = make_filter_bot(
+            derivatives_flow_gate_enabled=True,
+            derivatives_long_min_taker_lsr=0.72,
+            derivatives_short_max_taker_lsr=1.38,
+            derivatives_oi_drop_block_pct=0.0035,
+            funding_rate_extreme_block=0.0004,
+            orderbook_gate_enabled=True,
+            orderbook_long_min_bid_ask_ratio=0.38,
+            orderbook_short_max_bid_ask_ratio=2.60,
+        )
+        ctx_long = {'market_state': 'TREND_UP', 'signal': 'LONG'}
+
+        # 1) 主动卖盘碾压 (taker_lsr = 0.60 < 0.72) -> 拦截做多
+        bot._fetch_derivatives_snapshot = lambda: {
+            'taker_lsr': 0.60,
+            'oi_change_pct': 0.001,
+            'funding_rate': 0.0001,
+            'bid_ask_ratio': 1.1,
+        }
+        r1 = bot._derivatives_flow_gate_check('long', ctx_long)
+        self.assertTrue(r1['blocked'])
+        self.assertIn('Taker LSR=0.60', r1['reason'])
+
+        # 2) 空头平仓减仓反抽 (OI 下降 -0.45% <= -0.35% 且 LSR=0.88 < 0.95) -> 拦截做多
+        bot._fetch_derivatives_snapshot = lambda: {
+            'taker_lsr': 0.88,
+            'oi_change_pct': -0.0045,
+            'funding_rate': 0.0001,
+            'bid_ask_ratio': 1.1,
+        }
+        r2 = bot._derivatives_flow_gate_check('long', ctx_long)
+        self.assertTrue(r2['blocked'])
+        self.assertIn('空头平仓减仓反抽', r2['reason'])
+
+        # 3) 增仓放量真突破 -> 放行
+        bot._fetch_derivatives_snapshot = lambda: {
+            'taker_lsr': 1.25,
+            'oi_change_pct': 0.004,
+            'funding_rate': 0.0001,
+            'bid_ask_ratio': 1.2,
+        }
+        r3 = bot._derivatives_flow_gate_check('long', ctx_long)
+        self.assertFalse(r3['blocked'])
+
+
+
+
+class Round14DeepLayerLockAndShallowEscapeTests(unittest.TestCase):
+    """2026-11-15 第3层禁降级/禁下移 + PHASE2合理跨度选点 + 第2/3层变盘0.30%逃生测试。"""
+
+    def test_layer3_locks_out_closer_move_while_allowing_stranded_far_recalibration(self):
+        bot = make_filter_bot(
+            timeframe='5m',
+            sr_timeframe='1h',
+            structure_refresh_threshold=0.008,
+            structure_max_layer_gap_pct=0.032,
+            deep_layer_lock_closer_move=True,
+            leverage=3,
+        )
+        bot._price_to_precision = lambda p: round(float(p), 1)
+        bot._normalize_amount = lambda a: round(float(a), 4)
+        bot.state = types.SimpleNamespace(
+            symbol='BTC/USDT:USDT',
+            last_fill_price=64818.9,
+            last_fill_price_source='trade_history',
+            last_fill_order_id='ord-l2',
+            unresolved_fill_order_id='',
+            position_side='short',
+            pending_layer=3,
+        )
+        # 1) 第3层原挂单 66374.4 (距 64818.9 约 2.40% <= 3.2%)，不允许被拉近到 65253.9
+        plan_l3 = {
+            'layer_num': 3,
+            'phase': 'PHASE1',
+            'side': 'short',
+            'order_side': 'sell',
+            'amount': 0.0008,
+            'entry_price': 65253.9,
+            'execute_price': 65253.9,
+            'trigger_price': 0.0,
+            'avg_price': 64619.61,
+            'source': 'STRUCTURE',
+            'sr': {'timeframe': '1h', 'resistance': [65280.0]},
+        }
+        existing_l3 = [{'side': 'sell', 'price': 66374.4, 'amount': 0.0008, 'type': 'limit'}]
+        res_l3 = bot._stabilize_plan_with_existing_entry(plan_l3, existing_l3, current_price=65166.0)
+        self.assertEqual(res_l3['execute_price'], 66374.4)
+        self.assertTrue(res_l3.get('sticky_existing_price', False))
+
+        # 2) 第4层原挂单 68734.7 (距 65253.9 达 5.33% > 3.2%)，允许校准回合理 1h 阻力位 67113.9
+        bot.state.last_fill_price = 65253.9
+        bot.state.pending_layer = 4
+        plan_l4 = {
+            'layer_num': 4,
+            'phase': 'PHASE2',
+            'side': 'short',
+            'order_side': 'sell',
+            'amount': 0.001,
+            'entry_price': 67113.9,
+            'execute_price': 67113.9,
+            'trigger_price': 0.0,
+            'avg_price': 64861.24,
+            'source': 'STRUCTURE',
+            'sr': {'timeframe': '1h', 'resistance': [67140.8]},
+        }
+        existing_l4 = [{'side': 'sell', 'price': 68734.7, 'amount': 0.001, 'type': 'limit'}]
+        res_l4 = bot._stabilize_plan_with_existing_entry(plan_l4, existing_l4, current_price=65390.0)
+        self.assertEqual(res_l4['execute_price'], 67113.9)
+        self.assertFalse(res_l4.get('sticky_existing_price', False))
+
+    def test_phase2_layer4_selects_in_band_1h_resistance_without_overjumping(self):
+        bot = make_filter_bot(
+            timeframe='5m',
+            sr_timeframe='1h',
+            sr_fallback_timeframes=['4h', '1d', '3d', '1w'],
+            level_offset_pct=0.0004,
+            structure_refresh_threshold=0.008,
+            structure_max_layer_gap_pct=0.032,
+            phase_switch_layer=4,
+        )
+        bot.state = types.SimpleNamespace(
+            symbol='BTC/USDT:USDT',
+            last_fill_price=65253.9,
+            last_fill_price_source='trade_history',
+            last_fill_order_id='ord-l3',
+            unresolved_fill_order_id='',
+            position_side='short',
+        )
+        bot._phase_config = lambda phase=None: {'layer_min_gap_pct': 0.018}
+        sr_1h = {
+            'timeframe': '1h',
+            'support': [64254.6],
+            'resistance': [65560.1, 66164.0, 67140.8, 68762.18],
+            'atr': 450.0,
+        }
+        bot.find_support_resistance = lambda timeframe=None, **kw: sr_1h
+        price, sr = bot._select_structure_entry_price(
+            'short',
+            layer_num=4,
+            current_price=65390.5,
+            avg_price=64861.24,
+            phase='PHASE2',
+        )
+        self.assertIsNotNone(price)
+        self.assertAlmostEqual(price, 67140.8 * (1 - 0.0004), places=2)
+
+    def test_shallow_layer2_counter_trend_lowers_activation_to_30bps(self):
+        bot = make_filter_bot(
+            fee_rate=0.0005,
+            leverage=3,
+            trailing_activation_min_pct=0.0045,
+            protective_stop_min_profit_pct=0.005,
+            trailing_activation_max_pct=0.0075,
+            trailing_drawdown_min_ratio=0.10,
+            trailing_activation_layer_multipliers=[1.0, 0.9, 0.8, 0.7],
+            trailing_drawdown_layer_multipliers=[1.0, 0.92, 0.84, 0.76],
+            phase2_trailing_activation_min_pct=0.0032,
+            shallow_counter_trailing_activation_pct=0.0032,
+        )
+        act, trail = bot._dynamic_tp_values(
+            adx=42.0,
+            volatility_pct=0.0038,
+            layer=2,
+            counter_trend=True,
+            phase='PHASE1',
+        )
+        self.assertAlmostEqual(act, 0.0032)
+        self.assertLessEqual(trail, 0.16)
+
+
+
+
+class Round15PositionPeakAtrTests(unittest.TestCase):
+    """2026-11-17 修复开仓前历史K线老高低点污染 ATR 追踪止盈线回归测试。"""
+
+    def test_build_risk_context_clamps_recent_high_to_position_peak_for_long(self):
+        bot = make_filter_bot(
+            leverage=3,
+            atr_period=14,
+            fast_ema_period=20,
+            slow_ema_period=50,
+            rsi_period=14,
+            adx_period=14,
+            trailing_activation_min_pct=0.0045,
+            protective_stop_min_profit_pct=0.005,
+            trailing_activation_max_pct=0.0075,
+            trailing_drawdown_min_ratio=0.10,
+            trailing_activation_layer_multipliers=[1.0, 0.9, 0.8],
+            trailing_drawdown_layer_multipliers=[1.0, 0.92, 0.84],
+            phase2_trailing_activation_min_pct=0.0032,
+            shallow_counter_trailing_activation_pct=0.0032,
+            structure_tp_enabled=False,
+        )
+        bot.state = types.SimpleNamespace(
+            position_side='long',
+            layer=2,
+            phase='PHASE1',
+            entry_price=64633.11,
+            best_profit_pct=0.0034,
+            trailing_peak_profit_pct=0.0034,
+            last_fill_time='',
+        )
+        # 构造过去30根K线包含开仓前历史高点 65662.30，当前反弹价 64706.00
+        rows = []
+        for i in range(80):
+            base_p = 64500.0 + i * 2.5
+            high_v = 65662.30 if i == 60 else base_p + 80.0
+            close_v = 64706.0 if i == 79 else base_p + 20.0
+            rows.append({
+                'open': base_p,
+                'high': high_v,
+                'low': base_p - 80.0,
+                'close': close_v,
+                'volume': 100.0 + i,
+            })
+        df = pd.DataFrame(rows)
+        bot.fetch_ohlcv_df = lambda limit=80, **kw: df.copy()
+        ctx = bot._build_risk_context(position_side='long', layer=2)
+        self.assertIsNotNone(ctx)
+        # 极值高点应被钳制在持仓周期实际最高价 (~64706.36) 而非历史老高点 65662.30
+        self.assertLess(ctx['recent_high'], 64800.0)
+        self.assertLess(ctx['trail_price'], ctx['current_price'])
+
+
+
+
+class Round16SmartLoggingAndEventLedgerTests(unittest.TestCase):
+    """2026-11-17 结构位日志去重、轮询心跳降频与 martin-events.jsonl 事件账本测试。"""
+
+    def test_classify_and_record_event_writes_compact_jsonl_and_dedupes_gates(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ev_file = Path(tmpdir) / 'events.jsonl'
+            gate_state = {}
+            r1 = martin.classify_and_record_event(
+                "📋 首仓: BUY 0.0006 @ 65000.0 (保证金 13.77 USDT, 来源 test)",
+                events_file=ev_file,
+                gate_dedupe_state=gate_state,
+            )
+            self.assertIsNotNone(r1)
+            self.assertEqual(r1['type'], 'first_order')
+
+            g1 = martin.classify_and_record_event(
+                "⏸ 量能确认拦截首仓: 当前相对量能 RVOL=0.58 < 0.65（成交量萎缩），拒绝缩量假突破追空",
+                events_file=ev_file,
+                gate_dedupe_state=gate_state,
+            )
+            g2 = martin.classify_and_record_event(
+                "⏸ 量能确认拦截首仓: 当前相对量能 RVOL=0.55 < 0.65（成交量萎缩），拒绝缩量假突破追空",
+                events_file=ev_file,
+                gate_dedupe_state=gate_state,
+            )
+            self.assertIsNotNone(g1)
+            self.assertIsNone(g2)
+
+            lines = ev_file.read_text(encoding='utf-8').strip().splitlines()
+            self.assertEqual(len(lines), 2)
+
+    def test_tee_stream_throttles_duplicate_idle_polling_while_passing_events(self):
+        import io
+        primary = io.StringIO()
+        log_buf = io.StringIO()
+        tee = martin.TeeStream(primary, log_buf, heartbeat_sec=300.0)
+        for _ in range(5):
+            tee.write("--- [状态: IDLE] ---\n")
+            tee.write("📊 价格=64800.00 EMA20=64700.00\n")
+            tee.write("等待信号...\n")
+        tee.write("📋 首仓: SELL 0.0006 @ 64850.0\n")
+        output_lines = [l for l in log_buf.getvalue().splitlines() if l.strip()]
+        self.assertEqual(len(output_lines), 4)
+        self.assertIn("📋 首仓:", output_lines[-1])
+
+
+
+
+class Round17ProfileSwitchAndUltraStaleEscapeTests(unittest.TestCase):
+    """2026-11-17 策略档位一键切换 (9层保守 vs 方案A 5x/5层) 与 60m 横盘撤退测试。"""
+
+    def test_switch_profile_updates_config_between_9layer_and_plan_a(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_p = Path(tmpdir) / 'config.json'
+            shutil.copy2(ROOT / 'config' / 'config.json', cfg_p)
+            bot = make_filter_bot()
+            bot.config_path = cfg_p
+
+            k1 = bot.switch_profile('9layer')
+            self.assertEqual(k1, 'conservative_3x_9layer')
+            c1 = json.loads(cfg_p.read_text(encoding='utf-8'))
+            self.assertEqual(c1['leverage'], 3)
+            self.assertEqual(c1['max_layers'], 9)
+            self.assertAlmostEqual(c1['first_order_ratio'], 0.025)
+            self.assertAlmostEqual(c1['max_loss_pct'], 0.50)
+
+            k2 = bot.switch_profile('plan_a')
+            self.assertEqual(k2, 'plan_a_5x_5layer')
+            c2 = json.loads(cfg_p.read_text(encoding='utf-8'))
+            self.assertEqual(c2['leverage'], 5)
+            self.assertEqual(c2['max_layers'], 5)
+            self.assertAlmostEqual(c2['first_order_ratio'], 0.05)
+            self.assertAlmostEqual(c2['max_loss_pct'], 0.10)
+
+    def test_layer1_ultra_stale_sideways_allows_near_breakeven_exit(self):
+        from datetime import datetime, timedelta
+        bot = make_filter_bot(
+            layer1_stale_escape_enabled=True,
+            layer1_stale_escape_minutes=45.0,
+            layer1_stale_breakeven_pct=0.0026,
+            layer1_ultra_stale_escape_minutes=60.0,
+            layer1_ultra_stale_min_profit_pct=-0.0005,
+        )
+        past_70m = (datetime.now() - timedelta(minutes=70)).isoformat(timespec='seconds')
+        bot.state = types.SimpleNamespace(
+            layer=1,
+            activated=False,
+            last_fill_time=past_70m,
+            position_side='short',
+        )
+        pos = {'side': 'short', 'contracts': 0.0006}
+        ctx = {'adx': 16.4, 'rsi': 53.0, 'counter_trend': False}
+        self.assertTrue(bot._check_layer1_stale_escape(pos, -0.0002, ctx))
+
+
+
+
+class Round18SwingTpAndMakerFirstEntryTests(unittest.TestCase):
+    """2026-11-18 方案A波段止盈保底锁(0.90% ROE)与强趋势首仓贴盘口 Maker 挂单测试。"""
+
+    def test_strong_trend_passive_limit_places_maker_order_on_correct_side(self):
+        bot = make_filter_bot(
+            strong_trend_entry_enabled=True,
+            strong_trend_entry_adx=34.0,
+            strong_trend_max_adx=50.0,
+            strong_trend_short_max_rsi=42.0,
+            strong_trend_long_min_rsi=58.0,
+            strong_trend_entry_mode='passive_limit',
+            level_offset_pct=0.0004,
+        )
+        ctx_long = {'market_state': 'TREND_UP', 'signal': 'LONG', 'adx': 38.0, 'rsi': 62.0, 'atr': 150.0}
+        plan_l = bot._build_first_entry_plan('long', 65000.0, {'support': [64500.0], 'resistance': [65500.0]}, ctx_long)
+        self.assertEqual(plan_l['source'], 'strong_trend_passive_maker')
+        self.assertLess(plan_l['entry_price'], 65000.0)
+        self.assertGreater(plan_l['entry_price'], 64980.0)
+
+        ctx_short = {'market_state': 'TREND_DOWN', 'signal': 'SHORT', 'adx': 38.0, 'rsi': 38.0, 'atr': 150.0}
+        plan_s = bot._build_first_entry_plan('short', 65000.0, {'support': [64500.0], 'resistance': [65500.0]}, ctx_short)
+        self.assertEqual(plan_s['source'], 'strong_trend_passive_maker')
+        self.assertGreater(plan_s['entry_price'], 65000.0)
+        self.assertLess(plan_s['entry_price'], 65020.0)
+
+    def test_layer1_profit_lock_floor_prevents_exit_below_90bps(self):
+        bot = make_filter_bot(
+            leverage=5,
+            fee_rate=0.0005,
+            max_loss_pct=0.15,
+            trailing_activation_min_pct=0.0135,
+            trailing_activation_max_pct=0.022,
+            protective_stop_min_profit_pct=0.012,
+            trailing_profit_lock_floor_pct=0.009,
+            trailing_min_abs_drawdown_pct=0.0022,
+            wick_prearm_enabled=False,
+        )
+        bot.state = martin.RuntimeState(
+            bot_state='IN_STRATEGY',
+            position_side='long',
+            layer=1,
+            phase='PHASE1',
+            activated=True,
+            best_profit_pct=0.0140,
+            trailing_peak_profit_pct=0.0140,
+            active_trailing_drawdown_ratio=0.35,
+            entry_price=64000.0,
+        )
+        import threading
+        bot.state_lock = threading.RLock()
+        bot._save_runtime_state = lambda *a, **kw: None
+        bot._live_price_from_ws = lambda *a, **kw: 64112.0
+        # 峰值 1.40% ROE，虽然 35% 回撤比例算出来允许回撤 0.49% (到 0.91%)，若掉到 0.88% ROE (< 0.90% 保底锁) 必须立即触发平仓
+        bot._position_profit_pct = lambda *a, **kw: 0.0088
+        bot._refresh_realtime_risk_context = lambda *a, **kw: {
+            'layer': 1,
+            'adx': 35.0,
+            'volatility_pct': 0.0025,
+            'activate_pct': 0.0135,
+            'trail_ratio': 0.35,
+            'current_price': 64112.0,
+            'trail_price': 63500.0,
+            'trail_desc': 'test',
+        }
+        bot._arm_protective_stop = lambda *a, **kw: False
+        bot._clear_wick_prearm = lambda *a, **kw: None
+        self.assertTrue(bot.check_trailing_tp({'side': 'long', 'contracts': 0.0021, 'markPrice': 64112.0}))
+
+
+
+
+class Round19CrossTfSpacingAndLogDedupeTests(unittest.TestCase):
+    """2026-11-18 第十九轮：跨周期(5m->1h)间距ATR基准统一与TeeStream双粘性行独立节流测试。"""
+
+    def test_tee_stream_separates_sticky_amount_and_sticky_price_dedupe(self):
+        import io
+        primary = io.StringIO()
+        log_buf = io.StringIO()
+        tee = martin.TeeStream(primary, log_buf, heartbeat_sec=300.0)
+        line_amt = "🧷 第2层加仓数量保持不动: 沿用现有挂单数量 0.0024，新候选数量 0.0024 偏差未超过 1.00%\n"
+        line_prc = "🧷 第2层加仓挂单保持不动: 沿用现有挂单价 65153.60，新候选价 65153.60 未明显更优\n"
+        line_dep = "--- 部署 [long] 首仓 ---\n"
+
+        # 第一次轮询：均放行
+        tee.write(line_amt + line_prc + line_dep)
+        first_out = log_buf.getvalue()
+        self.assertEqual(first_out.count("数量保持不动"), 1)
+        self.assertEqual(first_out.count("挂单保持不动"), 1)
+        self.assertEqual(first_out.count("--- 部署 [long] 首仓 ---"), 1)
+
+        # 第二次、第三次轮询（300s内）：互相不覆盖签名，均应被抑制
+        tee.write(line_amt + line_prc + line_dep)
+        tee.write(line_amt + line_prc + line_dep)
+        second_out = log_buf.getvalue()
+        self.assertEqual(second_out.count("数量保持不动"), 1)
+        self.assertEqual(second_out.count("挂单保持不动"), 1)
+        self.assertEqual(second_out.count("--- 部署 [long] 首仓 ---"), 1)
+
+    def test_add_order_plan_uses_base_timeframe_atr_when_sr_falls_back_to_1h(self):
+        bot = make_filter_bot(
+            timeframe='5m',
+            sr_timeframe='1h',
+            leverage=5,
+            min_balance=2.0,
+            phase1_layer_min_gap_pct=0.006,
+            phase1_layer_min_gap_atr_multiplier=1.2,
+        )
+        bot.state = martin.RuntimeState(
+            bot_state='IN_STRATEGY',
+            position_side='short',
+            layer=1,
+            phase='PHASE1',
+            entry_price=64336.1,
+            last_fill_price=64336.1,
+            last_fill_price_source='trade_history',
+            last_fill_order_id='ord-1',
+            initial_balance=551.8,
+        )
+        import threading
+        bot._exit_in_progress = threading.Event()
+        bot.price_precision = 0.1
+        bot.amount_precision = 0.0001
+        bot._has_verified_last_fill_price = lambda: True
+        bot._ensure_verified_last_fill_price = lambda *a, **kw: True
+        bot._position_matches_verified_fill_anchor = lambda *a, **kw: True
+        bot._current_phase = lambda *a, **kw: 'PHASE1'
+        bot._phase_config = lambda phase=None: {
+            'phase': 'PHASE1',
+            'max_layers': 3,
+            'first_order_ratio': 0.05,
+            'layer_multipliers': [1, 1.15, 1.35],
+            'layer_index_offset': 0,
+            'layer_min_gap_pct': 0.006,
+            'layer_min_gap_atr_multiplier': 1.2,
+            'layer_trigger_base_pct': 0.006,
+            'layer_trigger_atr_multiplier': 1.2,
+        }
+        # 模拟 5m 没找到候选、回退到 1h 结构（1h ATR=530），但主周期 5m ATR=110
+        bot._select_structure_entry_price = lambda *a, **kw: (
+            65153.6,
+            {'timeframe': '1h', 'atr': 530.0, 'resistance': [65153.6], 'support': [64085.1]},
+        )
+        bot._extract_latest_atr = lambda **kw: (110.0, 64476.5)
+        bot.get_balance_snapshot = lambda: {'equity': 551.8, 'safe_tradable_margin': 520.0}
+        bot._calculate_order_margin = lambda desired, snap, label: desired
+        bot._normalize_amount = lambda amt: round(amt, 4)
+        bot._price_to_precision = lambda p: round(p, 1)
+
+        plan = bot._build_add_order_plan(
+            2,
+            64476.5,
+            position={'side': 'short', 'entryPrice': 64336.1, 'contracts': 0.0021},
+        )
+        self.assertIsNotNone(plan)
+        # spacing_ratio 应按 5m ATR (110 * 1.2 / 64476.5 = 0.205%) 与 base_pct (0.60%) 取 max = 0.006，而不是 1h ATR (530*1.2/64476.5 = 0.986%)
+        self.assertAlmostEqual(plan['spacing_ratio'], 0.006, places=4)
+        # 因此原本在 5m 挂出的 64779.3 (+0.689%) 依然合法，不会被误判间距不足而撤单
+        existing_plan = dict(plan, entry_price=64779.3, execute_price=64779.3, sticky_existing_price=True)
+        self.assertTrue(bot._is_add_order_plan_spacing_valid(existing_plan))
+
+
+
+
+class Round21LiveVReversalAndStopBoundaryTests(unittest.TestCase):
+    """2026-11-21 第二十一轮：当前未收盘K线盘中插针V反拦截 + 补仓单禁止挂在硬止损线外测试。"""
+
+    def test_v_reversal_blocks_intrabar_flash_crash_bounce_on_live_candle(self):
+        import pandas as pd
+        bot = make_filter_bot(
+            timeframe='5m',
+            v_reversal_gate_enabled=True,
+            v_reversal_lookback_bars=24,
+            v_reversal_washout_rsi_short=20.0,
+            v_reversal_bounce_atr_multiplier=0.80,
+            waterfall_override_enabled=False,
+        )
+        # 前29根收盘K线温和下跌（RSI=30），最后1根未收盘K线盘中插针砸至55344(RSI=19.1)后反弹至55830
+        rows = []
+        price = 57000.0
+        for i in range(29):
+            price -= 40.0
+            rows.append({
+                'open': price + 20.0,
+                'high': price + 30.0,
+                'low': price - 20.0,
+                'close': price,
+                'volume': 100.0,
+                'rsi': 32.0,
+                'atr': 250.0,
+            })
+        # 最后一根未收盘K线：插针底55344，现价已反弹+486点到55830
+        rows.append({
+            'open': 55800.0,
+            'high': 55860.0,
+            'low': 55344.0,
+            'close': 55830.0,
+            'volume': 500.0,
+            'rsi': 24.0,
+            'atr': 250.0,
+        })
+        df = pd.DataFrame(rows)
+        bot.fetch_ohlcv_df = lambda **kw: df
+        bot.add_indicators = lambda d: d
+
+        res = bot._v_reversal_gate_check('short', {
+            'market_state': 'TREND_DOWN',
+            'price': 55830.0,
+            'atr': 250.0,
+            'rsi': 24.0,
+            'ema_fast': 56060.0,
+        })
+        self.assertTrue(res['blocked'], f"Expected intrabar V-bounce to be blocked, got: {res}")
+        self.assertAlmostEqual(res['extreme_price'], 55344.0)
+
+    def test_structure_entry_rejects_far_fallback_beyond_hard_stop_loss(self):
+        bot = make_filter_bot(
+            leverage=5,
+            max_loss_pct=0.10,
+            level_offset_pct=0.0004,
+            phase1_layer_min_gap_pct=0.006,
+            structure_max_layer_gap_pct=0.020,
+            sr_timeframe='1h',
+            timeframe='5m',
+        )
+        # 第2层后均价 56146，末次成交 56405，5x 下 -10% 硬止损价约 57269；1h 阻力只有 59378（远超硬止损）
+        bot._structure_timeframes_for_layer = lambda layer_num: ['1h']
+        bot.find_support_resistance = lambda timeframe='1h': {
+            'timeframe': timeframe,
+            'resistance': [59378.8],
+            'support': [55477.3],
+            'atr': 500.0,
+        }
+        bot.state = martin.RuntimeState(last_fill_price=56405.5, phase='PHASE1')
+        bot._phase_config = lambda phase=None: {'layer_min_gap_pct': 0.006}
+        price, sr = bot._select_structure_entry_price(
+            side='short',
+            layer_num=3,
+            current_price=56438.8,
+            avg_price=56146.12,
+        )
+        # 必须拒绝 59355 远端结构位，返回 None 让外层回退到 ATR 合理间距补仓
+        self.assertIsNone(price)
+
+
+
+
+class Round22CounterCandleAndHtfRsiHardLockTests(unittest.TestCase):
+    """2026-11-22 第二十二轮：实盘5m强反抽K线禁逆势追单 + 1h大周期极端RSI禁追地板/天花板测试。"""
+
+    def test_v_reversal_blocks_short_against_strong_live_bullish_candle(self):
+        import pandas as pd
+        bot = make_filter_bot(
+            timeframe='5m',
+            v_reversal_gate_enabled=True,
+            v_reversal_lookback_bars=24,
+            v_reversal_washout_rsi_short=20.0,
+            v_reversal_bounce_atr_multiplier=0.80,
+            live_candle_counter_atr_ratio=0.45,
+            waterfall_override_enabled=False,
+        )
+        rows = []
+        p = 58000.0
+        for _ in range(29):
+            p -= 20.0
+            rows.append({'open': p + 10.0, 'high': p + 15.0, 'low': p - 15.0, 'close': p, 'volume': 100.0, 'rsi': 38.0, 'atr': 200.0})
+        # 当前未收盘5mK线开盘55650，现价拉到55830（+180 >= 0.45*200=90）
+        rows.append({'open': 55650.0, 'high': 55840.0, 'low': 55600.0, 'close': 55830.0, 'volume': 300.0, 'rsi': 35.0, 'atr': 200.0})
+        df = pd.DataFrame(rows)
+        bot.fetch_ohlcv_df = lambda **kw: df
+        bot.add_indicators = lambda d: d
+
+        res = bot._v_reversal_gate_check('short', {
+            'market_state': 'TREND_DOWN',
+            'price': 55830.0,
+            'atr': 200.0,
+            'rsi': 35.0,
+            'ema_fast': 56000.0,
+        })
+        self.assertTrue(res['blocked'])
+        self.assertIn('强力阳线反抽', res['reason'])
+
+    def test_htf_trend_gate_blocks_long_when_1h_rsi_extreme_overbought(self):
+        import pandas as pd
+        bot = make_filter_bot(
+            htf_trend_gate_enabled=True,
+            sr_timeframe='1h',
+            fast_ema_period=20,
+            slow_ema_period=50,
+            atr_period=14,
+            htf_rsi_extreme_oversold_block=26.0,
+            htf_rsi_extreme_overbought_block=74.0,
+        )
+        # 连续65根1h单边拉升K线 -> 1h RSI > 85
+        rows = []
+        p = 55000.0
+        for _ in range(65):
+            o = p
+            p += 120.0
+            rows.append({'open': o, 'high': p + 30.0, 'low': o - 10.0, 'close': p, 'volume': 500.0})
+        df_htf = pd.DataFrame(rows)
+        bot.fetch_ohlcv_df = lambda **kw: df_htf
+
+        res = bot._htf_trend_gate_check('long', {
+            'market_state': 'TREND_UP',
+            'price': p,
+        })
+        self.assertTrue(res['blocked'])
+        self.assertIn('极端超买', res['reason'])
+
+
+
+
+class Round23StructureDynamicTpAnd3x7ProfileTests(unittest.TestCase):
+    """2026-11-24 第二十三轮：方案A(3x 7层) + 行情结构动态止盈（真空期放宽/贴墙提前激活/RSI狂热锁利）测试。"""
+
+    def test_open_space_boosts_trail_ratio_and_rsi_climax_tightens_it(self):
+        bot = make_filter_bot(
+            leverage=3,
+            fee_rate=0.0005,
+            trailing_activation_min_pct=0.008,
+            protective_stop_min_profit_pct=0.0054,
+            structure_tp_enabled=True,
+            structure_tp_zone_atr_multiplier=0.35,
+            structure_tp_drawdown_multiplier=0.72,
+            structure_tp_trail_ratio_floor=0.05,
+            structure_tp_early_activation_pct=0.0055,
+            structure_tp_open_space_atr_multiplier=0.80,
+            structure_tp_open_space_drawdown_boost=1.25,
+            rsi_tp_tighten_overbought=78.0,
+            rsi_tp_tighten_oversold=22.0,
+        )
+        bot.state = martin.RuntimeState(layer=1)
+        bot._structure_tp_last_active = False
+        # 1h ATR=500，阻力远在 62000（距现价 61200 有 800 > 0.8*500=400）
+        bot._structure_tp_sr = lambda: {'atr': 500.0, 'resistance': [62000.0], 'support': [60000.0]}
+
+        # 场景1：前方真空 + 正常 RSI=62 -> 放宽回撤容忍 (0.25 * 1.25 = 0.3125)
+        act1, trail1, info1 = bot._structure_tp_adjust_values(
+            'long', 61200.0, 0.010, 0.25, layer=1, counter_trend=False, rsi=62.0
+        )
+        self.assertAlmostEqual(act1, 0.010)
+        self.assertAlmostEqual(trail1, 0.3125, places=4)
+        self.assertTrue(info1.get('open_space_boosted'))
+
+        # 场景2：同样真空，但 5m RSI=82 狂热插针见顶 -> 主动收紧回撤锁利 (0.25 * 0.72 = 0.18)
+        act2, trail2, info2 = bot._structure_tp_adjust_values(
+            'long', 61200.0, 0.010, 0.25, layer=1, counter_trend=False, rsi=82.0
+        )
+        self.assertAlmostEqual(trail2, 0.18, places=4)
+        self.assertTrue(info2.get('rsi_climax_tightened'))
+
+        # 场景3：逼近前方阻力墙 62000（距离 120 <= 0.35*500=175）-> 提前下探激活阈值至 0.55%
+        act3, trail3, info3 = bot._structure_tp_adjust_values(
+            'long', 61880.0, 0.010, 0.25, layer=1, counter_trend=False, rsi=66.0
+        )
+        self.assertTrue(info3.get('active'))
+        self.assertAlmostEqual(act3, 0.0055, places=4)
+        self.assertAlmostEqual(trail3, 0.18, places=4)
+
+
+
+
+class Round24PreTpBreakevenAndDynamicSizingTests(unittest.TestCase):
+    """2026-11-24 第二十四轮：提前保本护城河 + 目标解套均价动态反推补仓量测试。"""
+
+    def test_pre_tp_breakeven_arms_exchange_stop_before_trailing_activation(self):
+        bot = make_filter_bot(
+            leverage=3,
+            protective_stop_enabled=True,
+            protective_stop_min_profit_pct=0.0054,
+            protective_stop_profit_lock_ratio=0.62,
+            pre_tp_breakeven_enabled=True,
+            pre_tp_breakeven_trigger_pct=0.0055,
+            pre_tp_breakeven_lock_pct=0.0024,
+        )
+        bot.state = martin.RuntimeState(
+            bot_state='IN_STRATEGY',
+            position_side='long',
+            layer=1,
+            activated=False,
+            best_profit_pct=0.0058,
+            entry_price=60000.0,
+        )
+        armed_calls = []
+        bot._arm_protective_stop = lambda pos, **kw: (armed_calls.append(kw) or True)
+
+        # 未激活移动止盈前，浮盈达 0.58% >= 0.55% -> 应触发提前保本挂单，锁 +0.24% ROE
+        ok = bot._maybe_arm_pre_tp_breakeven({'side': 'long', 'entryPrice': 60000.0, 'contracts': 0.0011}, 0.0058, source="WS")
+        self.assertTrue(ok)
+        self.assertEqual(len(armed_calls), 1)
+        self.assertAlmostEqual(armed_calls[0]['override_lock_profit_pct'], 0.0024, places=4)
+
+        # 验证 _protective_stop_target 正确按 +0.24% ROE 计算多单保护价: 60000 * (1 + 0.0024/3) = 60048.0
+        bot.price_precision = 0.1
+        bot._price_to_precision = lambda p: round(p, 1)
+        target = bot._protective_stop_target(
+            {'side': 'long', 'entryPrice': 60000.0, 'contracts': 0.0011, 'leverage': 3},
+            current_profit_pct=0.0058,
+            best_profit_pct=0.0058,
+            override_lock_profit_pct=0.0024,
+        )
+        self.assertIsNotNone(target)
+        self.assertAlmostEqual(target['trigger_price'], 60048.0, places=1)
+
+    def test_dynamic_target_avg_sizing_scales_with_distance_within_guardrails(self):
+        import threading
+        bot = make_filter_bot(
+            timeframe='5m',
+            sr_timeframe='1h',
+            leverage=3,
+            min_balance=2.0,
+            price_precision=0.1,
+            amount_precision=0.0001,
+            dynamic_target_avg_sizing_enabled=True,
+            dynamic_target_rebound_base=0.44,
+            dynamic_target_rebound_min=0.36,
+            dynamic_sizing_min_scale=0.85,
+            dynamic_sizing_max_scale=1.50,
+            phase1_layer_min_gap_pct=0.006,
+            phase1_layer_min_gap_atr_multiplier=1.2,
+        )
+        bot._exit_in_progress = threading.Event()
+        bot.state = martin.RuntimeState(
+            bot_state='IN_STRATEGY',
+            position_side='long',
+            layer=1,
+            phase='PHASE1',
+            entry_price=60000.0,
+            last_fill_price=60000.0,
+            last_fill_price_source='trade_history',
+            last_fill_order_id='ord-1',
+            initial_balance=550.0,
+        )
+        bot._has_verified_last_fill_price = lambda: True
+        bot._guard_verified_anchor_for_position = lambda *a, **kw: True
+        bot._current_phase = lambda *a, **kw: 'PHASE1'
+        bot._phase_config = lambda phase=None: {
+            'phase': 'PHASE1',
+            'max_layers': 3,
+            'first_order_ratio': 0.04,
+            'layer_multipliers': [1, 1.15, 1.35],
+            'layer_index_offset': 0,
+            'layer_min_gap_pct': 0.006,
+            'layer_min_gap_atr_multiplier': 1.2,
+            'layer_trigger_base_pct': 0.006,
+            'layer_trigger_atr_multiplier': 1.2,
+        }
+        # 第2层挂在 58800（跌2.0%），目标反弹比 k=0.41 -> 需要 Q_add = 0.0011 * (0.59/0.41) = 0.001583 BTC -> margin ~31.0 U
+        # 基准保证金 = 550 * 0.04 * 1.15 = 25.3 U -> 动态结果 31.0 U 在 [21.5, 37.95] 护栏内，明显大于静态基准 25.3 U
+        bot._select_structure_entry_price = lambda *a, **kw: (58800.0, {'timeframe': '5m', 'atr': 150.0, 'support': [58800.0], 'resistance': []})
+        bot._extract_latest_atr = lambda **kw: (150.0, 59500.0)
+        bot.get_balance_snapshot = lambda: {'equity': 550.0, 'safe_tradable_margin': 500.0}
+        captured_margins = []
+        bot._calculate_order_margin = lambda desired, snap, label: (captured_margins.append(desired) or desired)
+        bot._normalize_amount = lambda amt: round(amt, 4)
+        bot._price_to_precision = lambda p: round(p, 1)
+
+        plan = bot._build_add_order_plan(
+            2,
+            59500.0,
+            position={'side': 'long', 'entryPrice': 60000.0, 'contracts': 0.0011},
+        )
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(captured_margins), 1)
+        base_margin = 550.0 * 0.04 * 1.15
+        self.assertGreater(captured_margins[0], base_margin * 1.10)
+        self.assertLessEqual(captured_margins[0], base_margin * 1.50 + 1e-6)
+
+
+
+
+class Round25GateSafetyOverrideAndEarlyWallBufferTests(unittest.TestCase):
+    """2026-11-25 第二十五轮：GateOrderTradeSafetyMixin 透传 override_lock_profit_pct + 贴墙提前激活回撤缓冲测试。"""
+
+    def test_gate_mixin_protective_stop_target_accepts_override_lock_profit_pct(self):
+        from trading.gate_order_trade_safety import GateOrderTradeSafetyMixin
+
+        class DummyGateBot(GateOrderTradeSafetyMixin, martin.MartinBot):
+            pass
+
+        bot = DummyGateBot.__new__(DummyGateBot)
+        bot.leverage = 3
+        bot.price_precision = 0.1
+        bot.protective_stop_min_profit_pct = 0.0054
+        bot.protective_stop_profit_lock_ratio = 0.62
+        bot.trailing_min_abs_drawdown_pct = 0.0018
+        bot.state = martin.RuntimeState(layer=1, best_profit_pct=0.0058)
+        bot._is_gate_exchange = lambda: True
+        bot._price_to_precision = lambda p: round(p, 1)
+
+        target = bot._protective_stop_target(
+            {'side': 'short', 'entryPrice': 60000.0, 'contracts': 0.0011, 'leverage': 3},
+            current_profit_pct=0.0058,
+            best_profit_pct=0.0058,
+            override_lock_profit_pct=0.0024,
+        )
+        self.assertIsNotNone(target)
+        # 空单锁定 +0.24% ROE @ 3x => 60000 * (1 - 0.0024/3) = 59952.0
+        self.assertAlmostEqual(target['trigger_price'], 59952.0, places=1)
+
+    def test_early_wall_activation_retains_drawdown_buffer_above_fee_floor(self):
+        import threading
+        bot = make_filter_bot(
+            leverage=3,
+            fee_rate=0.0005,
+            trailing_activation_min_pct=0.0080,
+            trailing_profit_lock_floor_pct=0.0054,
+            trailing_min_abs_drawdown_pct=0.0018,
+            protective_stop_enabled=False,
+        )
+        bot.state_lock = threading.RLock()
+        bot._save_runtime_state = lambda *a, **kw: None
+        bot._clear_wick_prearm = lambda *a, **kw: None
+        bot._arm_protective_stop = lambda *a, **kw: False
+        bot.state = martin.RuntimeState(
+            bot_state='IN_STRATEGY',
+            position_side='short',
+            layer=1,
+            activated=True,
+            best_profit_pct=0.0057,
+            trailing_peak_profit_pct=0.0057,
+            active_trailing_drawdown_ratio=0.18,
+            entry_price=59500.0,
+        )
+        # 模拟贴支撑提前激活到 0.57% 后仅小幅回撤 0.05% 到 0.52%：
+        # 过去会被 0.54% 掐死成 0.03% 秒洗；修复后应至少留出 0.18% 缓冲，不会在 0.52% 被洗掉
+        pos = {'side': 'short', 'entryPrice': 59500.0, 'markPrice': 59396.9, 'contracts': 0.0011, 'leverage': 3}
+        bot.get_active_position = lambda: pos
+        bot._calculate_profit_pct = lambda *a, **kw: 0.0052
+        bot._build_risk_context = lambda *a, **kw: {
+            'adx': 25.0,
+            'volatility_pct': 0.004,
+            'activate_pct': 0.0055,
+            'trail_ratio': 0.18,
+            'current_price': 59396.9,
+            'atr': 120.0,
+            'atr_stop_price': 60000.0,
+        }
+        triggered = bot.check_trailing_tp(pos)
+        self.assertFalse(triggered)
 
 
 if __name__ == '__main__':

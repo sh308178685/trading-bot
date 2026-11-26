@@ -79,24 +79,186 @@ if hasattr(sys.stderr, "reconfigure"):
 _LOG_FILE_HANDLE = None
 _ORIGINAL_STDOUT = sys.stdout
 _ORIGINAL_STDERR = sys.stderr
+EVENTS_FILE = ROOT / 'data' / 'martin-events.jsonl'
+
+
+def classify_and_record_event(
+    line: str,
+    events_file: Path = EVENTS_FILE,
+    gate_dedupe_state: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    s = (line or "").strip()
+    if not s:
+        return None
+    event_type = None
+    if s.startswith("📋 首仓:"):
+        event_type = "first_order"
+    elif "🎉 检测到新开仓" in s:
+        event_type = "position_open"
+    elif "🎉 检测到加仓成交" in s:
+        event_type = "layer_fill"
+    elif "🎉 检测到减仓成交" in s:
+        event_type = "position_reduce"
+    elif s.startswith("📋 [PHASE"):
+        event_type = "add_order_plan"
+    elif s.startswith("♻️"):
+        event_type = "order_rebuild"
+    elif "阶段切换" in s and s.startswith("🧭"):
+        event_type = "phase_switch"
+    elif "移动止盈已激活" in s:
+        event_type = "tp_activated"
+    elif any(k in s for k in ("回撤保护触发", "ATR止盈触发", "插针预挂[")) and (
+        s.startswith("🔴") or s.startswith("🎯")
+    ):
+        event_type = "tp_triggered"
+    elif any(k in s for k in ("执行总平仓", "首仓超时保本撤退", "检测到持仓已关闭")):
+        event_type = "exit_executed"
+    elif s.startswith("⏸") and ("拦截" in s or "跳过" in s):
+        event_type = "gate_block"
+    elif s.startswith("🛑") or s.startswith("❌"):
+        event_type = "alert"
+
+    if event_type is None:
+        return None
+
+    now_ts = time.time()
+    if event_type == "gate_block" and gate_dedupe_state is not None:
+        # 相同类型的拦截原因在 30 分钟内不重复写入事件账本
+        gate_key = "".join(ch for ch in s[:36] if not (ch.isdigit() or ch in ".-+"))
+        last_key = gate_dedupe_state.get("key")
+        last_at = float(gate_dedupe_state.get("at", 0.0) or 0.0)
+        if gate_key == last_key and (now_ts - last_at) < 1800.0:
+            return None
+        gate_dedupe_state["key"] = gate_key
+        gate_dedupe_state["at"] = now_ts
+
+    record = {
+        "ts": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        "type": event_type,
+        "msg": s,
+    }
+    try:
+        events_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(events_file, "a", encoding="utf-8") as ef:
+            ef.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+    return record
 
 
 class TeeStream:
-    def __init__(self, primary, log_handle):
+    def __init__(self, primary, log_handle, heartbeat_sec: float = 300.0):
         self.primary = primary
         self.log_handle = log_handle
         self._martin_is_tee = True
+        self.heartbeat_sec = max(float(heartbeat_sec), 30.0)
+        self._line_buf = ""
+        self._category_state: Dict[str, Tuple[str, float]] = {}
+        self._gate_dedupe_state: Dict[str, Any] = {}
+        self._suppress_poll_cycle = False
+        self._last_poll_header_at = 0.0
+        self._last_poll_header_sig = ""
+
+    def _should_emit_line(self, line: str) -> bool:
+        s = line.strip()
+        if not s:
+            return not self._suppress_poll_cycle
+
+        now = time.time()
+        # 1) 识别主循环周期头: --- [状态: IDLE] --- 或 --- [状态: IN_STRATEGY] ... ---
+        if s.startswith("--- [状态:"):
+            if (
+                s == self._last_poll_header_sig
+                and (now - self._last_poll_header_at) < self.heartbeat_sec
+            ):
+                self._suppress_poll_cycle = True
+                return False
+            self._suppress_poll_cycle = False
+            self._last_poll_header_sig = s
+            self._last_poll_header_at = now
+            return True
+
+        # 2) 高频轮询状态行：若处于被折叠的轮询周期且状态签名未变，则按 heartbeat_sec 节流
+        poll_categories = (
+            ("market_bar", "📊 价格="),
+            ("market_state", "📈 市场状态:"),
+            ("wait_signal", "等待信号..."),
+            ("wait_activate", "⏳ 等待激活:"),
+            ("trail_header", "📊 移动止盈:"),
+            ("deploy_header", "--- 部署 ["),
+            ("sticky_amt", "🧷 第"),
+            ("existing_add", "📋 当前已有 "),
+            ("compat_wait", "📊 趋势与挂单方向兼容"),
+            ("gate_pause", "⏸ "),
+        )
+        for cat, prefix in poll_categories:
+            if s.startswith(prefix):
+                state_key = cat
+                if cat == "sticky_amt":
+                    if "数量保持不动" in s:
+                        state_key = "sticky_amt_keep"
+                    elif "挂单保持不动" in s:
+                        state_key = "sticky_price_keep"
+                    else:
+                        state_key = "sticky_other"
+                # 对含实时价格/收益率浮动的行提取稳定签名，仅在状态实质变化或满5分钟心跳时打印
+                if cat in ("market_bar", "wait_activate", "trail_header"):
+                    sig = prefix
+                elif cat == "gate_pause":
+                    sig = "".join(ch for ch in s[:36] if not (ch.isdigit() or ch in ".-+"))
+                else:
+                    sig = s
+                prev_sig, prev_at = self._category_state.get(state_key, ("", 0.0))
+                if sig == prev_sig and (now - prev_at) < self.heartbeat_sec:
+                    self._suppress_poll_cycle = True
+                    return False
+                self._category_state[state_key] = (sig, now)
+                return True
+
+        # 其余所有实质事件行（下单、成交、撤单、切换、告警等）100% 实时放行，并重置折叠状态
+        self._suppress_poll_cycle = False
+        return True
 
     def write(self, data):
         if not isinstance(data, str):
             data = str(data)
-        written = self.primary.write(data)
-        self.primary.flush()
-        self.log_handle.write(data)
-        self.log_handle.flush()
-        return written
+        if "\n" not in data:
+            self._line_buf += data
+            return len(data)
+
+        combined = self._line_buf + data
+        parts = combined.split("\n")
+        self._line_buf = parts.pop()
+        out_chunks: List[str] = []
+        for raw_line in parts:
+            classify_and_record_event(
+                raw_line,
+                events_file=EVENTS_FILE,
+                gate_dedupe_state=self._gate_dedupe_state,
+            )
+            if self._should_emit_line(raw_line):
+                out_chunks.append(raw_line + "\n")
+
+        if out_chunks:
+            text_out = "".join(out_chunks)
+            self.primary.write(text_out)
+            self.primary.flush()
+            self.log_handle.write(text_out)
+            self.log_handle.flush()
+        return len(data)
 
     def flush(self):
+        if self._line_buf:
+            raw_line = self._line_buf
+            self._line_buf = ""
+            classify_and_record_event(
+                raw_line,
+                events_file=EVENTS_FILE,
+                gate_dedupe_state=self._gate_dedupe_state,
+            )
+            if self._should_emit_line(raw_line):
+                self.primary.write(raw_line)
+                self.log_handle.write(raw_line)
         self.primary.flush()
         self.log_handle.flush()
 
@@ -121,6 +283,21 @@ def _close_runtime_log():
         _LOG_FILE_HANDLE = None
 
 
+def _prune_old_runtime_logs(max_keep: int = 10) -> None:
+    try:
+        if not LOG_DIR.exists():
+            return
+        logs = sorted(LOG_DIR.glob("martin-*.log"), key=lambda p: p.stat().st_mtime)
+        if len(logs) > max_keep:
+            for old_log in logs[:-max_keep]:
+                try:
+                    old_log.unlink()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def configure_runtime_logging() -> Path:
     global _LOG_FILE_HANDLE
 
@@ -134,11 +311,12 @@ def configure_runtime_logging() -> Path:
         log_file = LOG_DIR / f"martin-{time.strftime('%Y%m%d-%H%M%S')}.log"
 
     log_file.parent.mkdir(parents=True, exist_ok=True)
+    _prune_old_runtime_logs(max_keep=10)
     _LOG_FILE_HANDLE = open(log_file, "a", encoding="utf-8", buffering=1)
-    sys.stdout = TeeStream(sys.stdout, _LOG_FILE_HANDLE)
-    sys.stderr = TeeStream(sys.stderr, _LOG_FILE_HANDLE)
+    sys.stdout = TeeStream(sys.stdout, _LOG_FILE_HANDLE, heartbeat_sec=300.0)
+    sys.stderr = TeeStream(sys.stderr, _LOG_FILE_HANDLE, heartbeat_sec=300.0)
     atexit.register(_close_runtime_log)
-    print(f"📝 运行日志已写入: {log_file}")
+    print(f"📝 运行日志已写入: {log_file} (精简心跳模式 + 事件账本 {EVENTS_FILE})")
     return log_file
 
 
@@ -191,7 +369,16 @@ class MartinBot:
         if config_path is None:
             config_path = ROOT / 'config' / 'config.json'
 
+        self.config_path = Path(config_path)
         self.config = load_runtime_config(config_path, default={})
+        self.active_profile = str(self.config.get('active_profile') or '').strip()
+        profiles_map = self.config.get('profiles')
+        if self.active_profile and isinstance(profiles_map, dict) and self.active_profile in profiles_map:
+            prof_data = profiles_map.get(self.active_profile)
+            if isinstance(prof_data, dict):
+                for pk, pv in prof_data.items():
+                    if pk != 'description':
+                        self.config[pk] = pv
         self.runtime_file = ROOT / 'data' / 'martin-runtime.json'
         self.live_snapshot_file = ROOT / 'data' / 'martin-live.json'
 
@@ -243,8 +430,8 @@ class MartinBot:
             max(self.trend_follow_adx_threshold + 6.0, 34.0),
         )
         self.strong_trend_max_adx = self._safe_float(
-            self.config.get('strong_trend_max_adx', 42.0),
-            42.0,
+            self.config.get('strong_trend_max_adx', 50.0),
+            50.0,
         )
         self.strong_trend_entry_mode = str(
             self.config.get('strong_trend_entry_mode', 'marketable_limit')
@@ -254,11 +441,11 @@ class MartinBot:
             0.0,
         )
         self.strong_trend_pullback_atr_ratio = max(
-            self._safe_float(self.config.get('strong_trend_pullback_atr_ratio', 0.15), 0.15),
+            self._safe_float(self.config.get('strong_trend_pullback_atr_ratio', 0.10), 0.10),
             0.0,
         )
         self.strong_trend_max_pullback_pct = max(
-            self._safe_float(self.config.get('strong_trend_max_pullback_pct', 0.0015), 0.0015),
+            self._safe_float(self.config.get('strong_trend_max_pullback_pct', 0.0008), 0.0008),
             0.0,
         )
         self.strong_trend_short_max_rsi = self._safe_float(
@@ -273,7 +460,8 @@ class MartinBot:
             self.config.get('keep_pending_entry_on_stretched', True)
         )
 
-        self.phase_switch_loss_pct = self._safe_float(self.config.get('phase_switch_loss_pct', 0.025), 0.025)
+        self.phase_switch_loss_pct = self._safe_float(self.config.get('phase_switch_loss_pct', 0.035), 0.035)
+        self.phase_switch_min_layer = max(int(self.config.get('phase_switch_min_layer', 3)), 1)
         self.phase_switch_layer = max(int(self.config.get('phase_switch_layer', 4)), 2)
         self.phase1_max_layers = max(int(self.config.get('phase1_max_layers', 3)), 1)
         self.phase1_first_order_ratio = self._safe_float(self.config.get('phase1_first_order_ratio', 0.025), 0.025)
@@ -336,7 +524,7 @@ class MartinBot:
             maximum=1.0,
         )
 
-        self.level_offset_pct = self.config.get('level_offset_pct', 0.001)              # 结构位偏移 0.1%
+        self.level_offset_pct = self._safe_float(self.config.get('level_offset_pct', 0.0004), 0.0004)  # 结构位偏移 0.04%（约30点）
         self.add_layer_base_offset_pct = self.config.get('add_layer_base_offset_pct', 0.005)  # 固定兜底偏移 0.5% * 层数
         self.structure_refresh_threshold = self.config.get('structure_refresh_threshold', 0.008)  # 结构变化阈值 0.8%
 
@@ -345,6 +533,53 @@ class MartinBot:
             self.config.get('structure_min_gap_atr_multiplier', 0.8),
             0.8,
         )
+        raw_fallback_tfs = self.config.get('sr_fallback_timeframes', ['4h', '1d', '3d', '1w'])
+        if isinstance(raw_fallback_tfs, (list, tuple)):
+            self.sr_fallback_timeframes = [
+                str(tf).strip() for tf in raw_fallback_tfs if str(tf).strip()
+            ]
+        else:
+            self.sr_fallback_timeframes = ['4h', '1d', '3d', '1w']
+        self.sr_htf_lookback = max(
+            int(self._safe_float(self.config.get('sr_htf_lookback', 100), 100)),
+            30,
+        )
+        self.volume_flow_gate_enabled = bool(self.config.get('volume_flow_gate_enabled', True))
+        self.volume_gate_min_rvol = max(
+            self._safe_float(self.config.get('volume_gate_min_rvol', 0.65), 0.65),
+            0.0,
+        )
+        self.volume_gate_directional_min_ratio = max(
+            self._safe_float(self.config.get('volume_gate_directional_min_ratio', 0.80), 0.80),
+            0.0,
+        )
+        self.derivatives_flow_gate_enabled = bool(self.config.get('derivatives_flow_gate_enabled', True))
+        self.derivatives_long_min_taker_lsr = max(
+            self._safe_float(self.config.get('derivatives_long_min_taker_lsr', 0.72), 0.72),
+            0.1,
+        )
+        self.derivatives_short_max_taker_lsr = max(
+            self._safe_float(self.config.get('derivatives_short_max_taker_lsr', 1.38), 1.38),
+            1.0,
+        )
+        self.derivatives_oi_drop_block_pct = max(
+            self._safe_float(self.config.get('derivatives_oi_drop_block_pct', 0.0035), 0.0035),
+            0.0,
+        )
+        self.funding_rate_extreme_block = max(
+            self._safe_float(self.config.get('funding_rate_extreme_block', 0.0004), 0.0004),
+            0.0,
+        )
+        self.orderbook_gate_enabled = bool(self.config.get('orderbook_gate_enabled', True))
+        self.orderbook_long_min_bid_ask_ratio = max(
+            self._safe_float(self.config.get('orderbook_long_min_bid_ask_ratio', 0.38), 0.38),
+            0.05,
+        )
+        self.orderbook_short_max_bid_ask_ratio = max(
+            self._safe_float(self.config.get('orderbook_short_max_bid_ask_ratio', 2.60), 2.60),
+            1.0,
+        )
+        self._derivatives_snapshot_cache: Optional[Dict[str, Any]] = None
         # SR 入场闸门：趋势信号贴近关键支撑/阻力时不追入，等有效破位再进
         self.sr_entry_gate_enabled = bool(self.config.get('sr_entry_gate_enabled', True))
         self.sr_gate_zone_atr_multiplier = min(
@@ -381,6 +616,62 @@ class MartinBot:
         self.structure_tp_sr_refresh_sec = max(
             self._safe_float(self.config.get('structure_tp_sr_refresh_sec', 60.0), 60.0),
             10.0,
+        )
+        # 行情点位动态止盈扩展参数（0 表示不启用，保持旧测试向后兼容）
+        self.structure_tp_early_activation_pct = max(
+            self._safe_float(self.config.get('structure_tp_early_activation_pct', 0.0), 0.0),
+            0.0,
+        )
+        self.structure_tp_open_space_atr_multiplier = max(
+            self._safe_float(self.config.get('structure_tp_open_space_atr_multiplier', 0.0), 0.0),
+            0.0,
+        )
+        self.structure_tp_open_space_drawdown_boost = max(
+            self._safe_float(self.config.get('structure_tp_open_space_drawdown_boost', 1.0), 1.0),
+            1.0,
+        )
+        self.rsi_tp_tighten_overbought = self._safe_float(
+            self.config.get('rsi_tp_tighten_overbought', 0.0), 0.0
+        )
+        self.rsi_tp_tighten_oversold = self._safe_float(
+            self.config.get('rsi_tp_tighten_oversold', 0.0), 0.0
+        )
+        # 提前保本护城河：未激活移动止盈前，第1层浮盈达标即提前挂交易所微利保本保护单
+        self.pre_tp_breakeven_enabled = bool(self.config.get('pre_tp_breakeven_enabled', False))
+        self.pre_tp_breakeven_trigger_pct = max(
+            self._safe_float(self.config.get('pre_tp_breakeven_trigger_pct', 0.0055), 0.0055),
+            0.0,
+        )
+        self.pre_tp_breakeven_lock_pct = max(
+            self._safe_float(self.config.get('pre_tp_breakeven_lock_pct', 0.0024), 0.0024),
+            0.0,
+        )
+        # 目标解套均价动态反推补仓量（带安全倍率护栏）
+        self.dynamic_target_avg_sizing_enabled = bool(
+            self.config.get('dynamic_target_avg_sizing_enabled', False)
+        )
+        self.dynamic_target_rebound_base = min(
+            max(self._safe_float(self.config.get('dynamic_target_rebound_base', 0.44), 0.44), 0.25),
+            0.60,
+        )
+        self.dynamic_target_rebound_min = min(
+            max(self._safe_float(self.config.get('dynamic_target_rebound_min', 0.36), 0.36), 0.25),
+            self.dynamic_target_rebound_base,
+        )
+        self.dynamic_sizing_min_scale = min(
+            max(self._safe_float(self.config.get('dynamic_sizing_min_scale', 0.85), 0.85), 0.50),
+            1.0,
+        )
+        self.dynamic_sizing_max_scale = max(
+            self._safe_float(self.config.get('dynamic_sizing_max_scale', 1.50), 1.50),
+            1.0,
+        )
+        self.trailing_min_abs_drawdown_pct = max(
+            self._safe_float(
+                self.config.get('trailing_min_abs_drawdown_pct', 0.0018),
+                0.0018,
+            ),
+            0.0,
         )
         # SR 结果缓存与收紧状态转换标记（in-memory）
         self._structure_tp_sr_cache: Dict[str, Any] = {'at': 0.0, 'sr': None}
@@ -441,14 +732,117 @@ class MartinBot:
             max(self._safe_float(self.config.get('ema_stretch_atr_multiplier', 1.6), 1.6), 0.1),
             1.65,
         )
+        # 准极值联合拉伸收紧：当 RSI 进入衰竭边缘（空单 <=32 / 多单 >=68）时，自动收紧允许偏离 EMA 的 ATR 倍数
+        self.ema_stretch_exhaustion_enabled = bool(
+            self.config.get('ema_stretch_exhaustion_enabled', True)
+        )
+        self.ema_stretch_exhaustion_short_rsi = self._safe_float(
+            self.config.get('ema_stretch_exhaustion_short_rsi', 32.0), 32.0
+        )
+        self.ema_stretch_exhaustion_long_rsi = self._safe_float(
+            self.config.get('ema_stretch_exhaustion_long_rsi', 68.0), 68.0
+        )
+        self.ema_stretch_exhaustion_atr_multiplier = self._safe_float(
+            self.config.get('ema_stretch_exhaustion_atr_multiplier', 0.95), 0.95
+        )
+        # 同向波段空间重置：上一单止盈后，再次同向首仓需满足“已回踩靠近 EMA20 修复”或“健康破前极值”
+        self.wave_reset_enabled = bool(self.config.get('wave_reset_enabled', True))
+        self.wave_reset_pullback_atr_multiplier = self._safe_float(
+            self.config.get('wave_reset_pullback_atr_multiplier', 0.75), 0.75
+        )
+        self.wave_reset_breakout_atr_multiplier = self._safe_float(
+            self.config.get('wave_reset_breakout_atr_multiplier', 0.30), 0.30
+        )
+        self.wave_reset_ttl_sec = max(
+            self._safe_float(self.config.get('wave_reset_ttl_sec', 7200.0), 7200.0),
+            60.0,
+        )
+        self.wave_reset_min_pullback_sec = max(
+            self._safe_float(self.config.get('wave_reset_min_pullback_sec', 180.0), 180.0),
+            0.0,
+        )
+        self.wave_reset_retrace_atr_multiplier = max(
+            self._safe_float(self.config.get('wave_reset_retrace_atr_multiplier', 0.45), 0.45),
+            0.0,
+        )
+        self.htf_trend_gate_enabled = bool(self.config.get('htf_trend_gate_enabled', True))
+        self.htf_trend_gate_atr_buffer = max(
+            self._safe_float(self.config.get('htf_trend_gate_atr_buffer', 0.15), 0.15),
+            0.0,
+        )
+        self.htf_rsi_extreme_oversold_block = self._safe_float(
+            self.config.get('htf_rsi_extreme_oversold_block', 26.0), 26.0
+        )
+        self.htf_rsi_extreme_overbought_block = self._safe_float(
+            self.config.get('htf_rsi_extreme_overbought_block', 74.0), 74.0
+        )
+        self.live_candle_counter_atr_ratio = max(
+            self._safe_float(self.config.get('live_candle_counter_atr_ratio', 0.45), 0.45),
+            0.0,
+        )
+        self.trend_ema_min_spread_atr_ratio = max(
+            self._safe_float(self.config.get('trend_ema_min_spread_atr_ratio', 0.18), 0.18),
+            0.0,
+        )
+        self.phase2_trailing_activation_min_pct = max(
+            self._safe_float(self.config.get('phase2_trailing_activation_min_pct', 0.0030), 0.0030),
+            0.001,
+        )
+        self.shallow_counter_trailing_activation_pct = max(
+            self._safe_float(
+                self.config.get('shallow_counter_trailing_activation_pct', 0.0030),
+                0.0030,
+            ),
+            0.001,
+        )
+        self.shallow_layer_escape_minutes = max(
+            self._safe_float(self.config.get('shallow_layer_escape_minutes', 25.0), 25.0),
+            5.0,
+        )
+        self.structure_max_layer_gap_pct = max(
+            self._safe_float(self.config.get('structure_max_layer_gap_pct', 0.032), 0.032),
+            0.01,
+        )
+        self.deep_layer_lock_closer_move = bool(
+            self.config.get('deep_layer_lock_closer_move', True)
+        )
+        self.layer1_stale_escape_enabled = bool(
+            self.config.get('layer1_stale_escape_enabled', True)
+        )
+        self.layer1_stale_escape_minutes = max(
+            self._safe_float(self.config.get('layer1_stale_escape_minutes', 45.0), 45.0),
+            5.0,
+        )
+        self.layer1_stale_breakeven_pct = max(
+            self._safe_float(self.config.get('layer1_stale_breakeven_pct', 0.0018), 0.0018),
+            0.0005,
+        )
+        self.layer1_ultra_stale_escape_minutes = max(
+            self._safe_float(self.config.get('layer1_ultra_stale_escape_minutes', 60.0), 60.0),
+            15.0,
+        )
+        self.layer1_ultra_stale_min_profit_pct = self._safe_float(
+            self.config.get('layer1_ultra_stale_min_profit_pct', -0.0005),
+            -0.0005,
+        )
+        self.trailing_profit_lock_floor_pct = max(
+            self._safe_float(self.config.get('trailing_profit_lock_floor_pct', 0.0), 0.0),
+            0.0,
+        )
         # 破位记忆：一轮在关键结构位附近离场后，该位置被 sr_timeframe 收盘确认破位前
         # 禁止同方向趋势首仓（空单对支撑/多单对阻力），防止"刚证明有效的位置"立刻反向再进
         self.break_memory_enabled = bool(self.config.get('break_memory_enabled', True))
         self.break_memory_zone_atr_multiplier = self._safe_float(
-            self.config.get('break_memory_zone_atr_multiplier', 0.5), 0.5
+            self.config.get('break_memory_zone_atr_multiplier', 0.30), 0.30
         )
         self.break_memory_invalidate_atr_multiplier = self._safe_float(
-            self.config.get('break_memory_invalidate_atr_multiplier', 1.0), 1.0
+            self.config.get('break_memory_invalidate_atr_multiplier', 0.50), 0.50
+        )
+        self.sr_gate_fast_confirm_enabled = bool(
+            self.config.get('sr_gate_fast_confirm_enabled', True)
+        )
+        self.sr_gate_fast_confirm_bars = max(
+            2, int(self._safe_float(self.config.get('sr_gate_fast_confirm_bars', 2), 2))
         )
         self.break_memory_ttl_sec = max(
             self._safe_float(self.config.get('break_memory_ttl_sec', 172800.0), 172800.0),
@@ -468,6 +862,7 @@ class MartinBot:
         self.entry_gate_state_file = ROOT / 'data' / 'entry-gate-state.json'
         self._last_cycle_end_ts = 0.0
         self._last_cycle_side: Optional[str] = None
+        self._last_cycle_exit_price = 0.0
         self._load_entry_gate_state()
 
         self.layer_min_gap_pct = self._safe_float(self.config.get('layer_min_gap_pct', self.phase2_layer_min_gap_pct), self.phase2_layer_min_gap_pct)
@@ -961,6 +1356,7 @@ class MartinBot:
         current_profit_pct: Optional[float] = None,
         best_profit_pct: Optional[float] = None,
         trail_ratio: Optional[float] = None,
+        override_lock_profit_pct: Optional[float] = None,
     ) -> Optional[Dict[str, float]]:
         entry_price = self._position_entry_price(position)
         if entry_price <= 0:
@@ -995,10 +1391,21 @@ class MartinBot:
             max(self.protective_stop_profit_lock_ratio, 1.0 - resolved_trail_ratio, 0.0),
             1.0,
         )
-        locked_profit_pct = max(
-            self.protective_stop_min_profit_pct,
-            best_profit * max(lock_ratio, 0.0),
+        min_abs_dd = self._safe_float(
+            getattr(self, 'trailing_min_abs_drawdown_pct', 0.0), 0.0
         )
+        if override_lock_profit_pct is not None and self._safe_float(override_lock_profit_pct, 0.0) > 0:
+            locked_profit_pct = self._safe_float(override_lock_profit_pct, 0.0)
+        else:
+            locked_profit_pct = max(
+                self.protective_stop_min_profit_pct,
+                best_profit * max(lock_ratio, 0.0),
+            )
+            if min_abs_dd > 0 and best_profit > 0.0032:
+                locked_profit_pct = min(
+                    locked_profit_pct,
+                    max(best_profit - min_abs_dd, 0.0032),
+                )
         if current_profit_pct is not None:
             current_profit = self._safe_float(current_profit_pct, 0.0)
             if not math.isfinite(current_profit) or current_profit <= 0:
@@ -1006,7 +1413,11 @@ class MartinBot:
             # A configured target floor must not prevent protection at the
             # activation boundary. Shrink the cushion for small profits instead
             # of demanding another +0.1% before submitting any protection.
-            cushion = min(0.001, current_profit * 0.20)
+            base_cushion = max(0.001, min_abs_dd)
+            cushion = min(
+                base_cushion,
+                current_profit * (0.35 if min_abs_dd > 0 else 0.20),
+            )
             lockable_profit_pct = current_profit - cushion
             locked_profit_pct = min(locked_profit_pct, lockable_profit_pct)
 
@@ -1239,6 +1650,41 @@ class MartinBot:
         except Exception as exc:
             print(f"⚠️ 插针预挂维护失败（下轮重试，不影响风控）: {exc}")
 
+    def _maybe_arm_pre_tp_breakeven(
+        self,
+        position: Dict[str, Any],
+        current_profit_pct: float,
+        source: str = "WS",
+    ) -> bool:
+        """提前保本护城河：未激活移动止盈前，第1层浮盈摸过触发线即在交易所挂出微利保本保护单。"""
+        if not bool(getattr(self, 'pre_tp_breakeven_enabled', False)):
+            return False
+        if self.state.activated or int(getattr(self.state, 'layer', 1) or 1) != 1:
+            return False
+        trigger_pct = self._safe_float(getattr(self, 'pre_tp_breakeven_trigger_pct', 0.0055), 0.0055)
+        lock_pct = self._safe_float(getattr(self, 'pre_tp_breakeven_lock_pct', 0.0024), 0.0024)
+        if trigger_pct <= 0 or lock_pct <= 0 or lock_pct >= trigger_pct:
+            return False
+        peak_pct = max(
+            self._safe_float(getattr(self.state, 'best_profit_pct', 0.0), 0.0),
+            self._safe_float(current_profit_pct, 0.0),
+        )
+        if peak_pct < trigger_pct:
+            return False
+        if self._safe_float(current_profit_pct, 0.0) <= lock_pct + 0.0005:
+            return False
+        if getattr(self.state, 'protective_stop_active', False) and self._safe_float(
+            getattr(self.state, 'protective_stop_price', 0.0), 0.0
+        ) > 0:
+            return False
+        return self._arm_protective_stop(
+            position,
+            current_profit_pct=current_profit_pct,
+            best_profit_pct=peak_pct,
+            reason=f"{source}提前保本护城河(浮盈≥{trigger_pct*100:.2f}%锁+{lock_pct*100:.2f}%)",
+            override_lock_profit_pct=lock_pct,
+        )
+
     def _arm_protective_stop(
         self,
         position: Dict[str, Any],
@@ -1247,6 +1693,7 @@ class MartinBot:
         best_profit_pct: Optional[float] = None,
         trail_ratio: Optional[float] = None,
         force: bool = False,
+        override_lock_profit_pct: Optional[float] = None,
     ) -> bool:
         if not self.protective_stop_enabled or self._exit_in_progress.is_set():
             return False
@@ -1276,6 +1723,7 @@ class MartinBot:
                     current_profit_pct=current_profit_pct,
                     best_profit_pct=best_profit_pct,
                     trail_ratio=trail_ratio,
+                    override_lock_profit_pct=override_lock_profit_pct,
                 )
                 if not target:
                     return False
@@ -1426,9 +1874,14 @@ class MartinBot:
         current_price: Optional[float] = None,
         current_profit_pct: Optional[float] = None,
     ) -> bool:
-        if str(self.state.phase or 'PHASE1').upper() == 'PHASE2':
-            return True
         if self.state.layer >= self.phase_switch_layer:
+            return True
+        # 至少已完成第3层加仓（layer >= phase_switch_min_layer，默认 3）才允许进入或维持 PHASE2，
+        # 防止 PHASE1 前3层尚未接完就把第2/3层挂单提前撤单推远导致错失拉均价解套机会
+        min_layer_for_loss_switch = max(int(getattr(self, 'phase_switch_min_layer', 3)), 1)
+        if int(getattr(self.state, 'layer', 0) or 0) < min_layer_for_loss_switch:
+            return False
+        if str(self.state.phase or 'PHASE1').upper() == 'PHASE2':
             return True
         if position is None:
             return False
@@ -1481,7 +1934,13 @@ class MartinBot:
             else:
                 base_pct = phase_cfg['layer_min_gap_pct']
                 atr_multiplier = phase_cfg['layer_min_gap_atr_multiplier']
-        scale = 1.0 + max(layer_num - 2, 0) * depth_scale
+        is_phase2 = str(phase or '').upper() == 'PHASE2'
+        base_depth_layer = (
+            max(int(getattr(self, 'phase_switch_layer', 4) or 4), 2)
+            if is_phase2
+            else 2
+        )
+        scale = 1.0 + max(layer_num - base_depth_layer, 0) * depth_scale
         ratios = [max(base_pct, 0.0) * scale]
         if current_price > 0 and atr_value > 0 and atr_multiplier > 0:
             ratios.append((atr_value * atr_multiplier * scale) / current_price)
@@ -1506,8 +1965,16 @@ class MartinBot:
 
         is_bullish = ema_fast > ema_slow and rsi > self.rsi_threshold
         is_bearish = ema_fast < ema_slow and rsi < self.rsi_threshold
+        min_spread_ratio = self._safe_float(
+            getattr(self, 'trend_ema_min_spread_atr_ratio', 0.0), 0.0
+        )
+        ema_spread_ok = (
+            min_spread_ratio <= 0
+            or atr <= 0
+            or abs(ema_fast - ema_slow) >= atr * min_spread_ratio
+        )
 
-        if self.trend_follow_enabled and adx >= self.trend_follow_adx_threshold:
+        if self.trend_follow_enabled and adx >= self.trend_follow_adx_threshold and ema_spread_ok:
             if is_bullish:
                 return "TREND_UP", "LONG"
             if is_bearish:
@@ -2427,10 +2894,15 @@ class MartinBot:
         spacing_ratio = max(self._safe_float(plan.get('spacing_ratio', 0.0), 0.0), 0.0)
         if anchor_price <= 0 or entry_price <= 0:
             return False
+        is_sticky = bool(
+            plan.get('sticky_existing_price')
+            or plan.get('sticky_existing_price_for_rebuild')
+        )
+        effective_spacing = spacing_ratio * (0.96 if is_sticky else 1.0)
         tolerance = max(abs(anchor_price) * 1e-12, 1e-15)
         if str(plan.get('side') or self.state.position_side or '').lower() == 'short':
-            return entry_price + tolerance >= anchor_price * (1 + spacing_ratio)
-        return entry_price <= anchor_price * (1 - spacing_ratio) + tolerance
+            return entry_price + tolerance >= anchor_price * (1 + effective_spacing)
+        return entry_price <= anchor_price * (1 - effective_spacing) + tolerance
 
     def _next_layer_trigger_ready(
         self,
@@ -2575,9 +3047,16 @@ class MartinBot:
                 entry_price = self._select_fallback_entry_price(side, layer_num, current_price, avg_price)
                 source = "FALLBACK"
 
-        atr_value = self._safe_float((sr or {}).get('atr', 0.0), 0.0)
-        if atr_value <= 0:
+        sr_tf = str((sr or {}).get('timeframe') or '').strip()
+        base_tf = str(getattr(self, 'timeframe', '5m') or '5m').strip()
+        if sr_tf and self._timeframe_seconds(sr_tf) > self._timeframe_seconds(base_tf):
             atr_value, _ = self._extract_latest_atr(limit=80)
+            if atr_value <= 0:
+                atr_value = self._safe_float((sr or {}).get('atr', 0.0), 0.0)
+        else:
+            atr_value = self._safe_float((sr or {}).get('atr', 0.0), 0.0)
+            if atr_value <= 0:
+                atr_value, _ = self._extract_latest_atr(limit=80)
         spacing_ratio = self._gap_ratio(
             current_price=current_price,
             atr_value=atr_value,
@@ -2612,11 +3091,35 @@ class MartinBot:
         if phase_layer_index < 0 or phase_layer_index >= len(layer_multipliers):
             print(f"⚠️ 当前阶段 {phase} 未配置第{layer_num}层倍率，跳过加仓")
             return None
-        desired_margin = base_equity * phase_cfg['first_order_ratio'] * layer_multipliers[phase_layer_index]
+        base_desired_margin = base_equity * phase_cfg['first_order_ratio'] * layer_multipliers[phase_layer_index]
+        desired_margin = base_desired_margin
+        dynamic_sizing_note = ""
+        if (
+            bool(getattr(self, 'dynamic_target_avg_sizing_enabled', False))
+            and layer_num >= 2
+            and position
+            and avg_price > 0
+            and entry_price > 0
+        ):
+            pos_contracts = self._safe_float(position.get('contracts', 0.0), 0.0)
+            if pos_contracts > 0:
+                gap_ratio_to_avg = abs(entry_price - avg_price) / avg_price
+                k_base = self._safe_float(getattr(self, 'dynamic_target_rebound_base', 0.44), 0.44)
+                k_min = self._safe_float(getattr(self, 'dynamic_target_rebound_min', 0.36), 0.36)
+                # 层数越深或偏离均价越远，越收紧目标反弹比例 k，把补仓后新均价拉得更近以便弱反弹解套
+                depth_step = max(layer_num - 2, 0) * 0.025
+                gap_step = 0.03 if gap_ratio_to_avg >= 0.018 else (0.015 if gap_ratio_to_avg >= 0.012 else 0.0)
+                target_k = max(k_min, min(k_base - depth_step - gap_step, 0.55))
+                target_contracts = pos_contracts * ((1.0 - target_k) / target_k)
+                target_margin = (target_contracts * entry_price) / max(self._safe_float(self.leverage, 1.0), 1.0)
+                min_scale = self._safe_float(getattr(self, 'dynamic_sizing_min_scale', 0.85), 0.85)
+                max_scale = self._safe_float(getattr(self, 'dynamic_sizing_max_scale', 1.50), 1.50)
+                desired_margin = min(max(target_margin, base_desired_margin * min_scale), base_desired_margin * max_scale)
+                dynamic_sizing_note = f"目标反弹{target_k*100:.0f}%动态反推({desired_margin/base_desired_margin:.2f}x基准)"
         layer_margin = self._calculate_order_margin(
             desired_margin,
             balance_snapshot,
-            f"第{layer_num}层",
+            f"第{layer_num}层" + (f"[{dynamic_sizing_note}]" if dynamic_sizing_note else ""),
         )
         if layer_margin < self.min_balance:
             print("❌ 当前可新增保证金不足，跳过本层加仓")
@@ -2658,8 +3161,14 @@ class MartinBot:
             f"📋 [{plan['phase']}] 第{layer_num}层: {plan['order_side'].upper()} {plan['amount']} @ {plan['entry_price']} "
             f"(保证金 {plan['layer_margin']:.2f} USDT, 倍率 {self._phase_config(plan['phase'])['layer_multipliers'][plan['phase_layer_index']]})"
         )
+        sr_tf_label = str((plan.get('sr') or {}).get('timeframe') or '')
+        source_label = (
+            f"{plan['source']}[{sr_tf_label}]"
+            if plan.get('source') == 'STRUCTURE' and sr_tf_label
+            else str(plan.get('source'))
+        )
         print(
-            f"   来源: {plan['source']} | 持仓均价: {plan['avg_price']:.2f} "
+            f"   来源: {source_label} | 持仓均价: {plan['avg_price']:.2f} "
             f"| 当前价: {plan['current_price']:.2f}"
         )
         sr = plan.get('sr')
@@ -2939,8 +3448,35 @@ class MartinBot:
             return plan
         if not self._is_structure_price_valid_for_side(side, current_price, avg_price, existing_price):
             return plan
-        if self._is_materially_better_structure_price(side, current_price, plan['execute_price'], existing_price):
+        plan_sr_tf = str((plan.get('sr') or {}).get('timeframe') or '')
+        if (
+            plan.get('source') == 'STRUCTURE'
+            and plan_sr_tf
+            and self._timeframe_seconds(plan_sr_tf) > self._timeframe_seconds(getattr(self, 'sr_timeframe', '1h'))
+            and self._relative_price_delta(existing_price, plan['execute_price']) >= max(self._safe_float(self.structure_refresh_threshold, 0.0), 0.008)
+        ):
             return plan
+        if self._is_materially_better_structure_price(side, current_price, plan['execute_price'], existing_price):
+            layer_num = int(plan.get('layer_num', 0) or getattr(self.state, 'pending_layer', 0) or 0)
+            if layer_num >= 3 and bool(getattr(self, 'deep_layer_lock_closer_move', True)):
+                last_fill = (
+                    self._safe_float(getattr(self.state, 'last_fill_price', 0.0), 0.0)
+                    if self._has_verified_last_fill_price()
+                    else 0.0
+                )
+                max_gap = max(
+                    self._safe_float(getattr(self, 'structure_max_layer_gap_pct', 0.032), 0.032),
+                    0.015,
+                ) * (1.0 + max(layer_num - 4, 0) * 0.25)
+                existing_gap = (
+                    abs(existing_price - last_fill) / last_fill
+                    if last_fill > 0
+                    else 0.0
+                )
+                if last_fill > 0 and existing_gap > max_gap:
+                    return plan
+            else:
+                return plan
 
         stabilized_plan = dict(plan)
         stabilized_plan['entry_price'] = existing_price
@@ -2980,6 +3516,14 @@ class MartinBot:
             return plan
         if not self._is_structure_price_valid_for_side(side, current_price, avg_price, existing_price):
             return plan
+        plan_sr_tf = str((plan.get('sr') or {}).get('timeframe') or '')
+        if (
+            plan.get('source') == 'STRUCTURE'
+            and plan_sr_tf
+            and self._timeframe_seconds(plan_sr_tf) > self._timeframe_seconds(getattr(self, 'sr_timeframe', '1h'))
+            and self._relative_price_delta(existing_price, plan['execute_price']) >= max(self._safe_float(self.structure_refresh_threshold, 0.0), 0.008)
+        ):
+            return plan
 
         stabilized_plan = dict(plan)
         stabilized_plan['entry_price'] = existing_price
@@ -3010,13 +3554,22 @@ class MartinBot:
             return f"方向不一致({existing_side} -> {plan['order_side']})"
 
         existing_amount = self._normalize_amount(self._safe_float(order.get('amount', 0.0), 0.0))
-        if self._amount_delta_ratio(existing_amount, plan['amount']) > self.entry_amount_refresh_tolerance:
+        amt_step_tol = (
+            self._safe_float(getattr(self, 'amount_precision', 0.0001), 0.0001) * 1.05
+            if bool(getattr(self, 'dynamic_target_avg_sizing_enabled', False))
+            else 0.0
+        )
+        if (
+            self._amount_delta_ratio(existing_amount, plan['amount']) > self.entry_amount_refresh_tolerance
+            and abs(existing_amount - self._safe_float(plan['amount'], 0.0)) > amt_step_tol
+        ):
             return f"数量不一致({existing_amount} -> {plan['amount']})"
 
         existing_price = self._price_to_precision(self._safe_float(order.get('price', 0.0), 0.0))
         existing_plan = dict(plan)
         existing_plan['entry_price'] = existing_price
         existing_plan['execute_price'] = existing_price
+        existing_plan['sticky_existing_price'] = True
         if not self._is_add_order_plan_spacing_valid(existing_plan):
             return (
                 f"现有委托价 {existing_price:.2f} 未满足相对真实末次成交价的最小层间距"
@@ -3429,12 +3982,33 @@ class MartinBot:
         adx: float = 0.0,
         volatility_pct: float = 0.0,
         layer: Optional[int] = None,
+        *,
+        counter_trend: bool = False,
+        phase: Optional[str] = None,
     ) -> Tuple[float, float]:
         """Return market-dynamic trailing values, tightened by confirmed layer."""
         effective_layer = max(int(layer if layer is not None else self.state.layer), 1)
         fee_rate = max(self._safe_float(getattr(self, 'fee_rate', 0.0005), 0.0005), 0.0)
         fee_floor = 2.0 * fee_rate * max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
-        activation_floor = self._trailing_activation_floor()
+        is_phase2 = str(phase or '').upper() == 'PHASE2'
+        if is_phase2:
+            activation_floor = max(
+                fee_floor + 0.0002,
+                self._safe_float(
+                    getattr(self, 'phase2_trailing_activation_min_pct', 0.0030),
+                    0.0030,
+                ),
+            )
+        elif effective_layer >= 2 and counter_trend:
+            activation_floor = max(
+                fee_floor + 0.0002,
+                self._safe_float(
+                    getattr(self, 'shallow_counter_trailing_activation_pct', 0.0030),
+                    0.0030,
+                ),
+            )
+        else:
+            activation_floor = self._trailing_activation_floor()
         activation_cap = max(
             self._safe_float(getattr(self, 'trailing_activation_max_pct', 0.01), 0.01),
             activation_floor,
@@ -3453,6 +4027,11 @@ class MartinBot:
         else:
             adx_multiplier = 0.7
             market_drawdown_ratio = 0.35
+
+        if counter_trend:
+            # 逆势持仓遇到高 ADX 属于逆风冲击，不能按顺势大波段放大止盈目标
+            adx_multiplier = min(adx_multiplier, 0.85)
+            market_drawdown_ratio = min(market_drawdown_ratio, 0.22)
 
         if volatility_pct > 0.03:
             volatility_multiplier = 1.3
@@ -3476,6 +4055,10 @@ class MartinBot:
         activate_pct = activation_floor + (
             (market_activation - activation_floor) * activation_layer_multiplier
         )
+        if (is_phase2 and (counter_trend or effective_layer >= 3)) or (
+            effective_layer >= 2 and counter_trend
+        ):
+            activate_pct = activation_floor
 
         drawdown_layer_multiplier = self._layer_schedule_value(
             getattr(self, 'trailing_drawdown_layer_multipliers', [1.0]),
@@ -3486,6 +4069,10 @@ class MartinBot:
             self._safe_float(getattr(self, 'trailing_drawdown_min_ratio', 0.10), 0.10),
             market_drawdown_ratio * drawdown_layer_multiplier,
         )
+        if (is_phase2 and (counter_trend or effective_layer >= 3)) or (
+            effective_layer >= 2 and counter_trend
+        ):
+            trail_ratio = min(trail_ratio, 0.16)
         return activate_pct, trail_ratio
 
     def _trailing_activation_floor(self) -> float:
@@ -3526,6 +4113,9 @@ class MartinBot:
         current_price: float,
         activate_pct: float,
         trail_ratio: float,
+        layer: Optional[int] = None,
+        counter_trend: bool = False,
+        rsi: Optional[float] = None,
     ) -> Tuple[float, float, Dict[str, Any]]:
         """结构收紧：价格贴近对手结构位时提前激活移动止盈并压缩回撤容忍。
 
@@ -3569,8 +4159,25 @@ class MartinBot:
         if atr <= 0:
             return _keep('无有效ATR(fail-open)')
         is_short = side == 'short'
-        levels = (sr.get('support') if is_short else sr.get('resistance')) or []
-        level = self._safe_float(levels[0], 0.0) if levels else 0.0
+        raw_key_levels = sr.get('key_support' if is_short else 'key_resistance')
+        levels = (
+            raw_key_levels
+            if raw_key_levels is not None
+            else (sr.get('support') if is_short else sr.get('resistance'))
+        ) or []
+        valid_levels = [
+            self._safe_float(lvl, 0.0)
+            for lvl in levels
+            if self._safe_float(lvl, 0.0) > 0
+            and (
+                (is_short and self._safe_float(lvl, 0.0) <= price)
+                or (not is_short and self._safe_float(lvl, 0.0) >= price)
+            )
+        ]
+        if valid_levels:
+            level = max(valid_levels) if is_short else min(valid_levels)
+        else:
+            level = self._safe_float(levels[0], 0.0) if levels else 0.0
         if level <= 0:
             return _keep(f'无可用{"支撑" if is_short else "阻力"}(fail-open)')
 
@@ -3581,19 +4188,55 @@ class MartinBot:
         )
         info.update({'level': level, 'distance': distance, 'zone': zone})
         level_name = '支撑' if is_short else '阻力'
-        if distance > zone:
-            return _keep(
-                f'距{level_name} {level:.2f} 还有 {distance:.2f}，超 zone {zone:.2f}，不收紧'
+        eff_layer = max(int(layer if layer is not None else getattr(getattr(self, 'state', None), 'layer', 1) or 1), 1)
+        rsi_val = self._safe_float(rsi, None) if rsi is not None else None
+        rsi_ob = self._safe_float(getattr(self, 'rsi_tp_tighten_overbought', 0.0), 0.0)
+        rsi_os = self._safe_float(getattr(self, 'rsi_tp_tighten_oversold', 0.0), 0.0)
+        rsi_climax = bool(
+            rsi_val is not None
+            and (
+                (not is_short and rsi_ob > 0 and rsi_val >= rsi_ob)
+                or (is_short and rsi_os > 0 and rsi_val <= rsi_os)
             )
+        )
+
+        if distance < 0 or distance > zone:
+            out_trail = trail_ratio
+            open_space_mult = self._safe_float(getattr(self, 'structure_tp_open_space_atr_multiplier', 0.0), 0.0)
+            open_space_boost = self._safe_float(getattr(self, 'structure_tp_open_space_drawdown_boost', 1.0), 1.0)
+            # 前方真空期放宽追踪吃大肉（仅顺风第1层且未见顶狂热时生效）
+            if (
+                eff_layer == 1
+                and not counter_trend
+                and not rsi_climax
+                and open_space_mult > 0
+                and open_space_boost > 1.0
+                and distance > atr * open_space_mult
+            ):
+                out_trail = min(max(trail_ratio * open_space_boost, trail_ratio), 0.35)
+                info['open_space_boosted'] = True
+            # 短线情绪狂热插针见顶时，主动收紧追踪回撤加速锁利
+            if rsi_climax:
+                floor_ratio = self._safe_float(getattr(self, 'structure_tp_trail_ratio_floor', 0.05), 0.05)
+                out_trail = max(min(out_trail * 0.72, 0.20), max(floor_ratio, 0.14))
+                info['rsi_climax_tightened'] = True
+            info['reason'] = f'距{level_name} {level:.2f} 还有 {distance:.2f}，超 zone {zone:.2f}，不收紧'
+            self._structure_tp_report_transition(False, info)
+            return activate_pct, out_trail, info
 
         activation_floor = self._trailing_activation_floor()
-        # 只降不升：动态阈值高于地板时压到地板，低于地板（深层已收紧）则保持
-        adjusted_activate = min(self._safe_float(activate_pct, activation_floor), activation_floor)
+        early_act = self._safe_float(getattr(self, 'structure_tp_early_activation_pct', 0.0), 0.0)
+        target_floor = min(activation_floor, early_act) if early_act > 0 else activation_floor
+        # 只降不升：动态阈值高于目标地板时压到目标地板，低于地板（深层已收紧）则保持
+        adjusted_activate = min(self._safe_float(activate_pct, target_floor), target_floor)
         multiplier = self._safe_float(getattr(self, 'structure_tp_drawdown_multiplier', 0.5), 0.5)
         floor_ratio = self._safe_float(
             getattr(self, 'structure_tp_trail_ratio_floor', 0.05), 0.05
         )
         adjusted_trail = max(self._safe_float(trail_ratio, floor_ratio) * multiplier, floor_ratio)
+        if rsi_climax:
+            adjusted_trail = max(min(adjusted_trail * 0.80, 0.18), max(floor_ratio, 0.14))
+            info['rsi_climax_tightened'] = True
         info.update({
             'active': True,
             'reason': (
@@ -3616,17 +4259,61 @@ class MartinBot:
         adx = self._safe_float(row['adx'], 20)
         current_price = self._safe_float(row['close'], 1)
         atr = self._safe_float(row['atr'], current_price * 0.02)
+        ema_fast = self._safe_float(row.get('ema_fast'), 0.0)
+        ema_slow = self._safe_float(row.get('ema_slow'), 0.0)
+        rsi = self._safe_float(row.get('rsi'), 50.0)
         volatility_pct = atr / current_price if current_price > 0 else 0.02
         effective_side = (position_side or self.state.position_side or '').lower()
         effective_layer = max(int(layer if layer is not None else self.state.layer), 1)
+        is_counter_trend = bool(
+            ema_fast > 0
+            and ema_slow > 0
+            and (
+                (effective_side == 'long' and ema_fast < ema_slow)
+                or (effective_side == 'short' and ema_fast > ema_slow)
+            )
+        )
+        if not is_counter_trend and effective_layer >= 2:
+            short_term_reversal = bool(
+                ema_fast > 0
+                and (
+                    (effective_side == 'long' and current_price < ema_fast and rsi <= 48.0)
+                    or (effective_side == 'short' and current_price > ema_fast and rsi >= 52.0)
+                )
+            )
+            stale_multi_layer = False
+            last_fill_time_str = str(getattr(self.state, 'last_fill_time', '') or '').strip()
+            if last_fill_time_str:
+                try:
+                    fill_dt = datetime.fromisoformat(last_fill_time_str)
+                    held_minutes = (datetime.now() - fill_dt).total_seconds() / 60.0
+                    escape_min = max(
+                        self._safe_float(getattr(self, 'shallow_layer_escape_minutes', 25.0), 25.0),
+                        5.0,
+                    )
+                    if held_minutes >= escape_min:
+                        stale_multi_layer = True
+                except Exception:
+                    pass
+            if short_term_reversal or stale_multi_layer:
+                is_counter_trend = True
+        current_phase = str(getattr(self.state, 'phase', 'PHASE1') or 'PHASE1').upper()
         activate_pct, trail_ratio = self._dynamic_tp_values(
             adx,
             volatility_pct,
             layer=effective_layer,
+            counter_trend=is_counter_trend,
+            phase=current_phase,
         )
         try:
             activate_pct, trail_ratio, structure_tp_info = self._structure_tp_adjust_values(
-                effective_side, current_price, activate_pct, trail_ratio
+                effective_side,
+                current_price,
+                activate_pct,
+                trail_ratio,
+                layer=effective_layer,
+                counter_trend=is_counter_trend,
+                rsi=rsi,
             )
         except Exception as exc:
             print(f"⚠️ 结构收紧评估失败(fail-open): {exc}")
@@ -3640,6 +4327,23 @@ class MartinBot:
         recent_high = self._safe_float(df['high'].tail(window).max(), current_price)
         recent_low = self._safe_float(df['low'].tail(window).min(), current_price)
 
+        # 防止多单补仓反弹或空单补仓回落刚激活移动止盈时，过去30根K线中包含开仓/补仓前的
+        # 历史老高点/老低点，导致 recent_high - 4*ATR 高于现价而同秒误触发 ATR 止盈。
+        entry_anchor = self._safe_float(getattr(self.state, 'entry_price', 0.0), 0.0)
+        if entry_anchor > 0:
+            peak_roe = max(
+                self._safe_float(getattr(self.state, 'trailing_peak_profit_pct', 0.0) or 0.0, 0.0),
+                self._safe_float(getattr(self.state, 'best_profit_pct', 0.0), 0.0),
+                0.0,
+            )
+            lev = max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
+            if effective_side == 'long':
+                pos_peak_high = max(current_price, entry_anchor * (1.0 + peak_roe / lev))
+                recent_high = min(recent_high, pos_peak_high)
+            elif effective_side == 'short':
+                pos_peak_low = min(current_price, entry_anchor * max(1.0 - peak_roe / lev, 0.01))
+                recent_low = max(recent_low, pos_peak_low)
+
         atr_multiplier = 4.0 if effective_layer < 4 else 3.0
 
         if effective_side == 'short':
@@ -3652,6 +4356,10 @@ class MartinBot:
         return {
             'adx': adx,
             'atr': atr,
+            'ema_fast': ema_fast,
+            'ema_slow': ema_slow,
+            'rsi': rsi,
+            'counter_trend': is_counter_trend,
             'current_price': current_price,
             'volatility_pct': volatility_pct,
             'layer': effective_layer,
@@ -5247,6 +5955,12 @@ class MartinBot:
         dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, pd.NA)
         df['adx'] = dx.rolling(self.adx_period).mean()
 
+        if 'volume' in df.columns:
+            vol_series = df['volume'].astype(float)
+            vol_ma20 = vol_series.rolling(20, min_periods=5).mean()
+            df['vol_ma20'] = vol_ma20
+            df['rvol'] = vol_series / vol_ma20.replace(0, pd.NA)
+
         return df
 
     def _infer_signal(self, row) -> Tuple[str, str]:
@@ -5268,12 +5982,33 @@ class MartinBot:
 
         market_state, signal = self._infer_signal(row)
 
+        live_rvol = self._safe_float(row.get('rvol'), 1.0)
+        closed_rvol = live_rvol
+        up_vol_sum = 0.0
+        down_vol_sum = 0.0
+        if len(df) >= 4 and 'rvol' in df.columns:
+            recent_closed_rvol = df['rvol'].iloc[-3:-1].dropna()
+            if not recent_closed_rvol.empty:
+                closed_rvol = self._safe_float(recent_closed_rvol.mean(), live_rvol)
+        rvol_val = max(closed_rvol, live_rvol) if closed_rvol > 0 else live_rvol
+        if len(df) >= 7 and 'volume' in df.columns:
+            closed_win = df.iloc[-7:-1]
+            for r_item in closed_win.itertuples(index=False):
+                v_item = max(self._safe_float(getattr(r_item, 'volume', 0.0), 0.0), 0.0)
+                c_item = self._safe_float(getattr(r_item, 'close', 0.0), 0.0)
+                o_item = self._safe_float(getattr(r_item, 'open', 0.0), 0.0)
+                if c_item >= o_item:
+                    up_vol_sum += v_item
+                else:
+                    down_vol_sum += v_item
+
         print(
             f"📊 价格={current_price:.2f} "
             f"EMA{self.fast_ema_period}={fast_ema_val:.2f} "
             f"EMA{self.slow_ema_period}={slow_ema_val:.2f} "
             f"RSI={rsi_val:.1f} "
-            f"ADX={adx_val:.1f}"
+            f"ADX={adx_val:.1f} "
+            f"RVOL={rvol_val:.2f}"
         )
         print(f"📈 市场状态: {market_state} | 信号: {signal}")
         adx_series = [
@@ -5289,6 +6024,9 @@ class MartinBot:
             'rsi': rsi_val,
             'adx': adx_val,
             'atr': self._safe_float(row.get('atr'), 0.0),
+            'rvol': rvol_val,
+            'up_vol_sum': up_vol_sum,
+            'down_vol_sum': down_vol_sum,
             'adx_series': adx_series,
         }
 
@@ -5368,8 +6106,27 @@ class MartinBot:
         if len(closed) < confirm_bars:
             return None
         if side == 'short':
-            return bool((closed < breakout_price).all())
-        return bool((closed > breakout_price).all())
+            confirmed_1h = bool((closed < breakout_price).all())
+        else:
+            confirmed_1h = bool((closed > breakout_price).all())
+        if confirmed_1h:
+            return True
+        if bool(getattr(self, 'sr_gate_fast_confirm_enabled', False)):
+            fast_tf = str(getattr(self, 'timeframe', '5m') or '5m')
+            fast_bars = max(2, int(getattr(self, 'sr_gate_fast_confirm_bars', 2) or 2))
+            if fast_tf != str(getattr(self, 'sr_timeframe', '1h') or '1h'):
+                df_fast = self.fetch_ohlcv_df(timeframe=fast_tf, limit=fast_bars + 10)
+                if df_fast is not None and len(df_fast) >= fast_bars + 1:
+                    closed_fast = df_fast.iloc[-(fast_bars + 1):-1]
+                    if len(closed_fast) >= fast_bars:
+                        closes_f = closed_fast['close']
+                        last_o = self._safe_float(closed_fast['open'].iloc[-1], 0.0)
+                        last_c = self._safe_float(closes_f.iloc[-1], 0.0)
+                        if side == 'short' and bool((closes_f < breakout_price).all()) and last_c < last_o:
+                            return True
+                        if side == 'long' and bool((closes_f > breakout_price).all()) and last_c > last_o:
+                            return True
+        return False
 
     def _sr_entry_gate_check(
         self,
@@ -5428,7 +6185,16 @@ class MartinBot:
         if side not in ('short', 'long'):
             return _allow(f'未知方向 {side}')
         is_short = side == 'short'
-        zone = atr * self._safe_float(getattr(self, 'sr_gate_zone_atr_multiplier', 0.5), 0.5)
+        zone_mult = self._safe_float(getattr(self, 'sr_gate_zone_atr_multiplier', 0.5), 0.5)
+        ema_fast_5m = self._safe_float(trend_context.get('ema_fast'), 0.0)
+        atr_5m = self._safe_float(trend_context.get('atr'), 0.0)
+        rsi_5m = self._safe_float(trend_context.get('rsi'), 0.0)
+        if ema_fast_5m > 0 and atr_5m > 0 and rsi_5m > 0:
+            if not is_short and abs(price - ema_fast_5m) <= 0.85 * atr_5m and 48.0 <= rsi_5m <= 66.0:
+                zone_mult *= 0.55
+            elif is_short and abs(ema_fast_5m - price) <= 0.85 * atr_5m and 34.0 <= rsi_5m <= 52.0:
+                zone_mult *= 0.55
+        zone = atr * zone_mult
         buffer_width = atr * self._safe_float(
             getattr(self, 'sr_gate_breakout_buffer_atr_multiplier', 0.25), 0.25
         )
@@ -5587,28 +6353,67 @@ class MartinBot:
         info['threshold'] = threshold
         ema_fast = self._safe_float(trend_context.get('ema_fast'), 0.0)
 
+        live_bar = df.iloc[-1] if len(df) >= 1 else None
+        live_rsi = self._safe_float(live_bar['rsi'], None) if live_bar is not None and 'rsi' in df.columns else None
+        live_open = self._safe_float(live_bar['open'], 0.0) if live_bar is not None and 'open' in df.columns else 0.0
+        live_low = self._safe_float(live_bar['low'], 0.0) if live_bar is not None else 0.0
+        live_high = self._safe_float(live_bar['high'], 0.0) if live_bar is not None else 0.0
+        ctx_rsi = self._safe_float(trend_context.get('rsi'), None)
+        counter_atr_ratio = self._safe_float(getattr(self, 'live_candle_counter_atr_ratio', 0.45), 0.45)
+        if counter_atr_ratio > 0 and live_open > 0 and atr > 0:
+            counter_thresh = atr * counter_atr_ratio
+            if side == 'short' and (price - live_open) >= counter_thresh:
+                return _block(
+                    f'当前实盘5mK线正强力阳线反抽(+{price - live_open:.2f}≥{counter_thresh:.2f}，'
+                    f'{counter_atr_ratio:.2f}×ATR)，禁止顶着拉盘阳线追空'
+                )
+            if side == 'long' and (live_open - price) >= counter_thresh:
+                return _block(
+                    f'当前实盘5mK线正强力阴线砸盘(-{live_open - price:.2f}≥{counter_thresh:.2f}，'
+                    f'{counter_atr_ratio:.2f}×ATR)，禁止顶着砸盘阴线追多'
+                )
+
         if side == 'short':
-            washout = self._safe_float(rsi_series.min(), 100.0)
+            # 将当前未收盘K线的盘中极值纳入洗盘低点与RSI统计，避免5m插针底当根K线暴力V反被漏判
+            rsi_candidates = [self._safe_float(rsi_series.min(), 100.0)]
+            if live_rsi is not None and live_rsi > 0:
+                rsi_candidates.append(live_rsi)
+            if ctx_rsi is not None and ctx_rsi > 0:
+                rsi_candidates.append(ctx_rsi)
+            washout = min(rsi_candidates)
             info['washout_rsi'] = round(washout, 2)
             washout_limit = self._safe_float(getattr(self, 'v_reversal_washout_rsi_short', 20.0), 20.0)
-            if washout > washout_limit:
-                return _allow(f'窗口内无洗盘超卖（RSI最低 {washout:.1f}）')
-            washout_low = self._safe_float(closed['low'].min(), 0.0)
+            closed_low = self._safe_float(closed['low'].min(), 0.0)
+            washout_low = min(closed_low, live_low) if (closed_low > 0 and live_low > 0) else (closed_low or live_low)
             info['extreme_price'] = washout_low
             bounce = price - washout_low
             info['bounce'] = round(bounce, 2)
+            # 即使RSI已在当根K线反弹脱离超卖，只要当前未收盘K线盘中插针后单根反弹 >= 1.25×ATR，也按底部暴力V反拦截
+            intrabar_v_bounce = (
+                live_low > 0
+                and (price - live_low) >= max(threshold, atr * 1.25)
+                and (washout <= washout_limit + 6.0)
+            )
+            if washout > washout_limit and not intrabar_v_bounce:
+                return _allow(f'窗口内无洗盘超卖（RSI最低 {washout:.1f}）')
             if bounce < threshold:
                 return _allow(
                     f'距洗盘低点 {washout_low:.2f} 仅 {bounce:.2f} < {threshold:.2f}，V反弹未确立'
                 )
-            # 若最近已收盘K线已停止反弹、连续收跌且价格仍在EMA快线下方，说明回踩已结束并恢复下跌趋势
+            # 若最近已收盘K线已回抽贴近EMA快线（≤0.85×ATR）、停止反弹并重新收跌，说明回踩修复完成并恢复下跌趋势
+            pullback_ema_ok = (ema_fast <= 0) or (abs(price - ema_fast) <= atr * 0.85)
             if len(closed) >= 2 and self._safe_float(rsi_series.tail(2).min(), 100.0) > washout_limit:
                 last_c = self._safe_float(closed['close'].iloc[-1], 0.0)
                 last_o = self._safe_float(closed['open'].iloc[-1], 0.0)
                 prev_c = self._safe_float(closed['close'].iloc[-2], 0.0)
-                if last_c < last_o and last_c < prev_c and (ema_fast <= 0 or price < ema_fast):
+                if (
+                    last_c < last_o
+                    and last_c < prev_c
+                    and (ema_fast <= 0 or price < ema_fast)
+                    and pullback_ema_ok
+                ):
                     return _allow(
-                        f'洗盘后反弹已结束并重新收阴转跌（最新收盘 {last_c:.2f} < {prev_c:.2f}），放行顺势空'
+                        f'洗盘后反弹已回抽EMA并重新收阴转跌（最新收盘 {last_c:.2f} < {prev_c:.2f}），放行顺势空'
                     )
             return _block(
                 f'洗盘RSI低至 {washout:.1f} 后已从 {washout_low:.2f} 反弹 {bounce:.2f}'
@@ -5616,27 +6421,44 @@ class MartinBot:
                 f'跌回 {washout_low + threshold:.2f} 下方自动解除'
             )
         if side == 'long':
-            blowoff = self._safe_float(rsi_series.max(), 0.0)
+            rsi_candidates = [self._safe_float(rsi_series.max(), 0.0)]
+            if live_rsi is not None and live_rsi > 0:
+                rsi_candidates.append(live_rsi)
+            if ctx_rsi is not None and ctx_rsi > 0:
+                rsi_candidates.append(ctx_rsi)
+            blowoff = max(rsi_candidates)
             info['washout_rsi'] = round(blowoff, 2)
             blowoff_limit = self._safe_float(getattr(self, 'v_reversal_washout_rsi_long', 80.0), 80.0)
-            if blowoff < blowoff_limit:
-                return _allow(f'窗口内无狂热超买（RSI最高 {blowoff:.1f}）')
-            washout_high = self._safe_float(closed['high'].max(), 0.0)
+            closed_high = self._safe_float(closed['high'].max(), 0.0)
+            washout_high = max(closed_high, live_high) if (closed_high > 0 and live_high > 0) else (closed_high or live_high)
             info['extreme_price'] = washout_high
             drop = washout_high - price
             info['bounce'] = round(drop, 2)
+            intrabar_v_drop = (
+                live_high > 0
+                and (live_high - price) >= max(threshold, atr * 1.25)
+                and (blowoff >= blowoff_limit - 6.0)
+            )
+            if blowoff < blowoff_limit and not intrabar_v_drop:
+                return _allow(f'窗口内无狂热超买（RSI最高 {blowoff:.1f}）')
             if drop < threshold:
                 return _allow(
                     f'距狂热高点 {washout_high:.2f} 仅 {drop:.2f} < {threshold:.2f}，V反转未确立'
                 )
-            # 若最近已收盘K线已停止回落、连续收阳且价格仍在EMA快线上方，说明回踩已结束并恢复上涨趋势
+            # 若最近已收盘K线已回踩贴近EMA快线（≤0.85×ATR）、停止回落并重新收阳，说明回踩修复完成并恢复上涨趋势
+            pullback_ema_ok = (ema_fast <= 0) or (abs(price - ema_fast) <= atr * 0.85)
             if len(closed) >= 2 and self._safe_float(rsi_series.tail(2).max(), 0.0) < blowoff_limit:
                 last_c = self._safe_float(closed['close'].iloc[-1], 0.0)
                 last_o = self._safe_float(closed['open'].iloc[-1], 0.0)
                 prev_c = self._safe_float(closed['close'].iloc[-2], 0.0)
-                if last_c > last_o and last_c > prev_c and (ema_fast <= 0 or price > ema_fast):
+                if (
+                    last_c > last_o
+                    and last_c > prev_c
+                    and (ema_fast <= 0 or price > ema_fast)
+                    and pullback_ema_ok
+                ):
                     return _allow(
-                        f'冲高回踩已结束并重新收阳转涨（最新收盘 {last_c:.2f} > {prev_c:.2f}），放行顺势多'
+                        f'冲高回踩已贴近EMA并重新收阳转涨（最新收盘 {last_c:.2f} > {prev_c:.2f}），放行顺势多'
                     )
             return _block(
                 f'狂热RSI高至 {blowoff:.1f} 后已从 {washout_high:.2f} 回落 {drop:.2f}'
@@ -5854,6 +6676,23 @@ class MartinBot:
 
         side = str(trade_side or '').lower()
         multiplier = self._safe_float(info['multiplier'], 1.5)
+        rsi = self._safe_float(trend_context.get('rsi'), 0.0)
+        if bool(getattr(self, 'ema_stretch_exhaustion_enabled', False)) and rsi > 0:
+            short_rsi_cap = self._safe_float(
+                getattr(self, 'ema_stretch_exhaustion_short_rsi', 32.0), 32.0
+            )
+            long_rsi_floor = self._safe_float(
+                getattr(self, 'ema_stretch_exhaustion_long_rsi', 68.0), 68.0
+            )
+            exhaust_mult = self._safe_float(
+                getattr(self, 'ema_stretch_exhaustion_atr_multiplier', 0.95), 0.95
+            )
+            if side == 'short' and rsi <= short_rsi_cap:
+                multiplier = min(multiplier, exhaust_mult)
+                info['multiplier'] = multiplier
+            elif side == 'long' and rsi >= long_rsi_floor:
+                multiplier = min(multiplier, exhaust_mult)
+                info['multiplier'] = multiplier
         threshold = atr * multiplier
         deviation = (ema_fast - price) if side == 'short' else (price - ema_fast)
         info['deviation'] = deviation
@@ -5896,6 +6735,7 @@ class MartinBot:
             payload: Dict[str, Any] = {
                 'last_cycle_end_ts': self._safe_float(getattr(self, '_last_cycle_end_ts', 0.0), 0.0),
                 'last_cycle_side': str(getattr(self, '_last_cycle_side', '') or '').lower(),
+                'last_cycle_exit_price': self._safe_float(getattr(self, '_last_cycle_exit_price', 0.0), 0.0),
             }
             memory = getattr(self, '_break_memory', None)
             if isinstance(memory, dict) and memory.get('side') in ('long', 'short'):
@@ -6041,6 +6881,11 @@ class MartinBot:
             getattr(self, 'break_memory_invalidate_atr_multiplier', 1.0), 1.0
         )
         is_short = side == 'short'
+        ema_fast_5m = self._safe_float(trend_context.get('ema_fast'), 0.0)
+        atr_5m = self._safe_float(trend_context.get('atr'), 0.0)
+        if ema_fast_5m > 0 and atr_5m > 0 and price > 0 and atr_recorded > 0:
+            if abs(price - ema_fast_5m) <= 0.85 * atr_5m:
+                invalidate_atr = min(invalidate_atr, atr_recorded * 0.40)
         if price > 0 and invalidate_atr > 0:
             invalidated = price >= level + invalidate_atr if is_short else price <= level - invalidate_atr
             if invalidated:
@@ -6081,6 +6926,9 @@ class MartinBot:
                 self._last_cycle_end_ts = ts
             if side in ('long', 'short'):
                 self._last_cycle_side = side
+            exit_price = self._safe_float(data.get('last_cycle_exit_price'), 0.0)
+            if exit_price > 0:
+                self._last_cycle_exit_price = exit_price
             memory = data.get('break_memory')
             if isinstance(memory, dict) and memory.get('side') in ('long', 'short'):
                 level = self._safe_float(memory.get('level'), 0.0)
@@ -6098,13 +6946,149 @@ class MartinBot:
             print(f"⚠️ 读取入场闸门状态失败（忽略，冷却期从零开始）: {exc}")
 
     def _record_cycle_end(self) -> None:
-        """记录一轮结束的时间与方向，供同方向重入冷却使用。"""
+        """记录一轮结束的时间、方向与离场价，供同方向重入冷却与波段空间重置使用。"""
         side = str(getattr(self.state, 'position_side', '') or '').lower()
         if side not in ('long', 'short'):
             return
         self._last_cycle_end_ts = time.time()
         self._last_cycle_side = side
+        exit_price = 0.0
+        try:
+            sr_now = self._structure_tp_sr() or {}
+            exit_price = self._safe_float(sr_now.get('current_price'), 0.0)
+        except Exception:
+            exit_price = 0.0
+        if exit_price <= 0:
+            try:
+                ticker = self.exchange.fetch_ticker(self.symbol) if getattr(self, 'exchange', None) else {}
+                exit_price = self._safe_float((ticker or {}).get('last'), 0.0)
+            except Exception:
+                exit_price = 0.0
+        if exit_price <= 0:
+            exit_price = self._safe_float(getattr(self.state, 'last_fill_price', 0.0), 0.0)
+        self._last_cycle_exit_price = exit_price
         self._persist_entry_gate_state()
+
+    def _wave_reset_gate_check(
+        self,
+        trade_side: str,
+        trend_context: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """同向波段空间重置校验：上一轮止盈离场后，再次同向首仓需满足均线回踩重置或健康破位。"""
+        info: Dict[str, Any] = {
+            'enabled': bool(getattr(self, 'wave_reset_enabled', False)),
+            'blocked': False,
+            'side': str(trade_side or '').lower(),
+            'last_exit_price': self._safe_float(getattr(self, '_last_cycle_exit_price', 0.0), 0.0),
+            'reason': '',
+        }
+
+        def _allow(reason: str, clear: bool = False) -> Dict[str, Any]:
+            if clear and getattr(self, '_last_cycle_exit_price', 0.0) > 0:
+                self._last_cycle_exit_price = 0.0
+                self._persist_entry_gate_state()
+            info['reason'] = reason
+            return info
+
+        if not info['enabled']:
+            return _allow('波段重置未启用')
+        if not trend_context:
+            return _allow('无趋势上下文(fail-open)')
+        last_side = str(getattr(self, '_last_cycle_side', '') or '').lower()
+        last_exit_price = info['last_exit_price']
+        side = info['side']
+        if last_side not in ('long', 'short') or last_exit_price <= 0:
+            return _allow('无上一轮待重置离场锚点')
+        if side != last_side:
+            return _allow(f'方向相反（上一轮 {last_side}），无需同向波段重置')
+        last_ts = self._safe_float(getattr(self, '_last_cycle_end_ts', 0.0), 0.0)
+        ttl_sec = self._safe_float(getattr(self, 'wave_reset_ttl_sec', 7200.0), 7200.0)
+        if last_ts > 0 and (time.time() - last_ts) >= ttl_sec:
+            return _allow('上一轮离场锚点已超期，结构已刷新', clear=True)
+
+        price = self._safe_float(trend_context.get('price'), 0.0)
+        ema_fast = self._safe_float(trend_context.get('ema_fast'), 0.0)
+        atr = self._safe_float(trend_context.get('atr'), 0.0)
+        rsi = self._safe_float(trend_context.get('rsi'), 0.0)
+        if price <= 0 or ema_fast <= 0 or atr <= 0:
+            return _allow('无有效价格/EMA/ATR(fail-open)')
+
+        pullback_mult = self._safe_float(
+            getattr(self, 'wave_reset_pullback_atr_multiplier', 0.75), 0.75
+        )
+        pullback_band = atr * pullback_mult
+        dist_to_ema = abs(price - ema_fast)
+        rsi_healthy = (rsi <= 0) or (34.0 <= rsi <= 66.0)
+        min_pullback_sec = self._safe_float(
+            getattr(self, 'wave_reset_min_pullback_sec', 180.0), 180.0
+        )
+        elapsed_ok = (last_ts <= 0) or ((time.time() - last_ts) >= min_pullback_sec)
+        retrace_mult = self._safe_float(
+            getattr(self, 'wave_reset_retrace_atr_multiplier', 0.45), 0.45
+        )
+        retrace_band = atr * retrace_mult
+        if side == 'short':
+            retraced_from_exit = (price >= last_exit_price + retrace_band) or (price >= ema_fast)
+        else:
+            retraced_from_exit = (price <= last_exit_price - retrace_band) or (price <= ema_fast)
+        if dist_to_ema <= pullback_band and rsi_healthy and elapsed_ok and retraced_from_exit:
+            return _allow(
+                f'已回踩EMA{self.fast_ema_period}完成波段重置（偏离 {dist_to_ema:.2f} ≤ {pullback_band:.2f}）',
+                clear=True,
+            )
+
+        break_mult = self._safe_float(
+            getattr(self, 'wave_reset_breakout_atr_multiplier', 0.30), 0.30
+        )
+        break_band = atr * break_mult
+        short_rsi_cap = self._safe_float(
+            getattr(self, 'ema_stretch_exhaustion_short_rsi', 32.0), 32.0
+        )
+        long_rsi_floor = self._safe_float(
+            getattr(self, 'ema_stretch_exhaustion_long_rsi', 68.0), 68.0
+        )
+        break_ema_cap = atr * 1.10
+        v_rev_blocked = bool(
+            self._v_reversal_gate_check(side, trend_context).get('blocked')
+        )
+        if side == 'short':
+            break_target = last_exit_price - break_band
+            if (
+                price <= break_target
+                and (rsi <= 0 or rsi > short_rsi_cap)
+                and dist_to_ema <= break_ema_cap
+                and not v_rev_blocked
+            ):
+                return _allow(
+                    f'已健康跌破前单离场价 {last_exit_price:.2f}（现价 {price:.2f} ≤ {break_target:.2f}，RSI={rsi:.1f}）',
+                    clear=True,
+                )
+            info['blocked'] = True
+            info['reason'] = (
+                f'上一轮空单离场于 {last_exit_price:.2f}，当前 {price:.2f} 既未回踩'
+                f'EMA{self.fast_ema_period}({ema_fast:.2f}±{pullback_band:.0f})修复，'
+                f'也未健康破低(≤{break_target:.2f}、RSI>{short_rsi_cap:.0f}、距EMA≤{break_ema_cap:.0f}且非V反期，当前RSI={rsi:.1f})，拒绝尾浪重开'
+            )
+            return info
+
+        break_target = last_exit_price + break_band
+        if (
+            price >= break_target
+            and (rsi <= 0 or rsi < long_rsi_floor)
+            and dist_to_ema <= break_ema_cap
+            and not v_rev_blocked
+        ):
+            return _allow(
+                f'已健康突破前单离场价 {last_exit_price:.2f}（现价 {price:.2f} ≥ {break_target:.2f}，RSI={rsi:.1f}）',
+                clear=True,
+            )
+        info['blocked'] = True
+        info['reason'] = (
+            f'上一轮多单离场于 {last_exit_price:.2f}，当前 {price:.2f} 既未回踩'
+            f'EMA{self.fast_ema_period}({ema_fast:.2f}±{pullback_band:.0f})修复，'
+            f'也未健康破高(≥{break_target:.2f}且RSI<{long_rsi_floor:.0f}，当前RSI={rsi:.1f})，拒绝尾浪重开'
+        )
+        return info
 
     def _reentry_cooldown_check(self, trade_side: str) -> Dict[str, Any]:
         """同方向重入冷却：上一轮结束后 N 分钟内禁止同方向首仓。"""
@@ -6268,6 +7252,377 @@ class MartinBot:
             )
         return _allow(f'ADX抬升 {rise:+.1f} 未达阈值 {threshold:.0f}')
 
+    def _htf_trend_gate_check(
+        self,
+        trade_side: str,
+        trend_context: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """大周期（sr_timeframe，默认 1h）趋势过滤：禁止 5m 假突破在 1h 强反向趋势压制下逆势追首仓。"""
+        info: Dict[str, Any] = {
+            'enabled': bool(getattr(self, 'htf_trend_gate_enabled', False)),
+            'blocked': False,
+            'side': str(trade_side or '').lower(),
+            'reason': '',
+        }
+
+        def _allow(reason: str) -> Dict[str, Any]:
+            info['reason'] = reason
+            return info
+
+        if not info['enabled']:
+            return _allow('大周期趋势门未启用')
+        if not trend_context:
+            return _allow('无趋势上下文(fail-open)')
+        market_state = str(trend_context.get('market_state') or '').upper()
+        if market_state not in ('TREND_UP', 'TREND_DOWN'):
+            return _allow(f'非趋势信号({market_state or "N/A"})不受大周期趋势门限制')
+
+        htf = str(getattr(self, 'sr_timeframe', '1h') or '1h')
+        slow_p = int(getattr(self, 'slow_ema_period', 50) or 50)
+        df_htf = self.fetch_ohlcv_df(timeframe=htf, limit=max(65, slow_p + 15))
+        if df_htf is None or len(df_htf) < 25:
+            return _allow('大周期K线不可用(fail-open)')
+        try:
+            fast_p = int(getattr(self, 'fast_ema_period', 20) or 20)
+            atr_p = int(getattr(self, 'atr_period', 14) or 14)
+            closes = df_htf['close'].astype(float)
+            highs = df_htf['high'].astype(float)
+            lows = df_htf['low'].astype(float)
+            htf_fast = self._safe_float(closes.ewm(span=fast_p, adjust=False).mean().iloc[-1], 0.0)
+            htf_slow = self._safe_float(closes.ewm(span=slow_p, adjust=False).mean().iloc[-1], 0.0)
+            prev_close = closes.shift(1)
+            tr = (highs - lows).combine((highs - prev_close).abs(), max).combine((lows - prev_close).abs(), max)
+            htf_atr = self._safe_float(tr.rolling(atr_p).mean().iloc[-1], 0.0)
+            price = self._safe_float(trend_context.get('price'), self._safe_float(closes.iloc[-1], 0.0))
+        except Exception as exc:
+            return _allow(f'大周期指标异常(fail-open): {exc}')
+
+        if htf_fast <= 0 or htf_slow <= 0 or price <= 0:
+            return _allow('大周期均线无效(fail-open)')
+
+        buf_mult = self._safe_float(getattr(self, 'htf_trend_gate_atr_buffer', 0.15), 0.15)
+        buf = htf_atr * buf_mult if htf_atr > 0 else 0.0
+        side = info['side']
+        # 大周期极端 RSI 硬锁：1h RSI < 26 暴跌末端禁追空，1h RSI > 74 狂拉末端禁追多
+        try:
+            delta = closes.diff()
+            gain = delta.clip(lower=0.0).rolling(14).mean()
+            loss = (-delta.clip(upper=0.0)).rolling(14).mean()
+            last_gain = self._safe_float(gain.iloc[-1], 0.0)
+            last_loss = self._safe_float(loss.iloc[-1], 0.0)
+            if last_loss > 0:
+                htf_rsi = 100.0 - (100.0 / (1.0 + (last_gain / last_loss)))
+            elif last_gain > 0:
+                htf_rsi = 100.0
+            else:
+                htf_rsi = 50.0
+        except Exception:
+            htf_rsi = 50.0
+        htf_oversold = self._safe_float(getattr(self, 'htf_rsi_extreme_oversold_block', 26.0), 26.0)
+        htf_overbought = self._safe_float(getattr(self, 'htf_rsi_extreme_overbought_block', 74.0), 74.0)
+        if side == 'short' and htf_oversold > 0 and htf_rsi < htf_oversold:
+            info['blocked'] = True
+            info['reason'] = (
+                f'{htf} 大周期 RSI={htf_rsi:.1f} < {htf_oversold:.0f} 极端超卖，暴跌末端随时暴力V反，禁止追空地板'
+            )
+            return info
+        if side == 'long' and htf_overbought > 0 and htf_rsi > htf_overbought:
+            info['blocked'] = True
+            info['reason'] = (
+                f'{htf} 大周期 RSI={htf_rsi:.1f} > {htf_overbought:.0f} 极端超买，狂拉末端随时插针回落，禁止顶部追多'
+            )
+            return info
+
+        if side == 'long' and htf_fast < htf_slow and price < (htf_fast - buf):
+            info['blocked'] = True
+            info['reason'] = (
+                f'{htf} 处于空头压制(EMA{self.fast_ema_period}={htf_fast:.2f} < '
+                f'EMA{self.slow_ema_period}={htf_slow:.2f}，现价 {price:.2f} 未站上 {htf} EMA{self.fast_ema_period})，'
+                f'拒绝 5m 逆大势追多'
+            )
+            return info
+        if side == 'short' and htf_fast > htf_slow and price > (htf_fast + buf):
+            info['blocked'] = True
+            info['reason'] = (
+                f'{htf} 处于多头排列(EMA{self.fast_ema_period}={htf_fast:.2f} > '
+                f'EMA{self.slow_ema_period}={htf_slow:.2f}，现价 {price:.2f} 未跌破 {htf} EMA{self.fast_ema_period})，'
+                f'拒绝 5m 逆大势追空'
+            )
+            return info
+        return _allow(f'{htf} 大周期方向兼容')
+
+    def _volume_flow_gate_check(
+        self,
+        trade_side: str,
+        trend_context: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """量能确认门（RVOL 相对成交量比率 + 阴阳量比）：拦截横盘缩量假金叉/死叉与无量死猫跳。"""
+        info: Dict[str, Any] = {
+            'enabled': bool(getattr(self, 'volume_flow_gate_enabled', False)),
+            'blocked': False,
+            'side': str(trade_side or '').lower(),
+            'rvol': 1.0,
+            'reason': '',
+        }
+
+        def _allow(reason: str) -> Dict[str, Any]:
+            info['reason'] = reason
+            return info
+
+        if not info['enabled']:
+            return _allow('量能确认门未启用')
+        if not trend_context:
+            return _allow('无趋势上下文(fail-open)')
+        market_state = str(trend_context.get('market_state') or '').upper()
+        if market_state not in ('TREND_UP', 'TREND_DOWN'):
+            return _allow(f'非趋势信号({market_state or "N/A"})不受量能门限制')
+        if 'rvol' not in trend_context or trend_context.get('rvol') is None:
+            return _allow('无RVOL数据(fail-open)')
+
+        rvol = self._safe_float(trend_context.get('rvol'), 1.0)
+        info['rvol'] = rvol
+        if rvol <= 0:
+            return _allow('RVOL无效(fail-open)')
+
+        min_rvol = self._safe_float(getattr(self, 'volume_gate_min_rvol', 0.65), 0.65)
+        if rvol < min_rvol:
+            info['blocked'] = True
+            info['reason'] = (
+                f'当前相对量能 RVOL={rvol:.2f} < {min_rvol:.2f}（成交量萎缩），'
+                f'拒绝缩量假突破追{"多" if info["side"] == "long" else "空"}'
+            )
+            return info
+
+        up_vol = self._safe_float(trend_context.get('up_vol_sum'), 0.0)
+        down_vol = self._safe_float(trend_context.get('down_vol_sum'), 0.0)
+        dir_ratio = self._safe_float(
+            getattr(self, 'volume_gate_directional_min_ratio', 0.80), 0.80
+        )
+        if up_vol > 0 and down_vol > 0 and rvol < 1.05:
+            if info['side'] == 'long' and (up_vol / down_vol) < dir_ratio:
+                info['blocked'] = True
+                info['reason'] = (
+                    f'近6根阳线量/阴线量={up_vol/down_vol:.2f} < {dir_ratio:.2f} 且 RVOL={rvol:.2f} 未放量，'
+                    '属缩量反抽诱多，拒绝开多'
+                )
+                return info
+            if info['side'] == 'short' and (down_vol / up_vol) < dir_ratio:
+                info['blocked'] = True
+                info['reason'] = (
+                    f'近6根阴线量/阳线量={down_vol/up_vol:.2f} < {dir_ratio:.2f} 且 RVOL={rvol:.2f} 未放量，'
+                    '属缩量回调诱空，拒绝开空'
+                )
+                return info
+
+        return _allow(f'量能健康(RVOL={rvol:.2f})')
+
+    def _fetch_derivatives_snapshot(self) -> Optional[Dict[str, Any]]:
+        """获取 Gate.io 原生衍生品数据（主动买卖比 lsr_taker、持仓量 OI 变化率、资金费率与盘口前20档买卖比）。"""
+        now = time.time()
+        cache = getattr(self, '_derivatives_snapshot_cache', None)
+        if isinstance(cache, dict) and (now - self._safe_float(cache.get('ts'), 0.0)) < 20.0:
+            return cache.get('data')
+
+        ex = getattr(self, 'exchange', None)
+        if ex is None:
+            return None
+
+        snapshot: Dict[str, Any] = {}
+        stats_fn = getattr(ex, 'publicFuturesGetSettleContractStats', None)
+        if callable(stats_fn):
+            try:
+                contract_name = str(getattr(self, 'symbol', 'BTC/USDT:USDT')).split(':')[0].replace('/', '_')
+                rows = stats_fn({'settle': 'usdt', 'contract': contract_name, 'interval': '5m', 'limit': 6})
+                if isinstance(rows, list) and len(rows) >= 2:
+                    last_row = rows[-1] or {}
+                    prev_row = rows[-2] or {}
+                    lsr_last = self._safe_float(last_row.get('lsr_taker'), 0.0)
+                    lsr_prev = self._safe_float(prev_row.get('lsr_taker'), lsr_last)
+                    taker_lsr = (lsr_last * 0.6 + lsr_prev * 0.4) if (lsr_last > 0 and lsr_prev > 0) else lsr_last
+                    oi_now = self._safe_float(last_row.get('open_interest'), 0.0)
+                    base_idx = max(0, len(rows) - 4)
+                    oi_base = self._safe_float((rows[base_idx] or {}).get('open_interest'), 0.0)
+                    oi_change_pct = ((oi_now - oi_base) / oi_base) if (oi_now > 0 and oi_base > 0) else 0.0
+                    funding_rate = self._safe_float(last_row.get('last_funding_rate'), 0.0)
+                    snapshot['taker_lsr'] = taker_lsr
+                    snapshot['oi_change_pct'] = oi_change_pct
+                    snapshot['funding_rate'] = funding_rate
+            except Exception as exc:
+                print(f"⚠️ 获取合约统计数据失败(fail-open): {exc}")
+
+        if bool(getattr(self, 'orderbook_gate_enabled', True)):
+            ob_fn = getattr(ex, 'fetch_order_book', None)
+            if callable(ob_fn):
+                try:
+                    ob = ob_fn(self.symbol, limit=20)
+                    bids = (ob or {}).get('bids') or []
+                    asks = (ob or {}).get('asks') or []
+                    bid_vol = sum(self._safe_float(b[1], 0.0) for b in bids[:20] if len(b) >= 2)
+                    ask_vol = sum(self._safe_float(a[1], 0.0) for a in asks[:20] if len(a) >= 2)
+                    if bid_vol > 0 and ask_vol > 0:
+                        snapshot['bid_ask_ratio'] = bid_vol / ask_vol
+                except Exception as exc:
+                    print(f"⚠️ 获取盘口深度数据失败(fail-open): {exc}")
+
+        if not snapshot:
+            return None
+        self._derivatives_snapshot_cache = {'ts': now, 'data': snapshot}
+        return snapshot
+
+    def _derivatives_flow_gate_check(
+        self,
+        trade_side: str,
+        trend_context: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """衍生品筹码与盘口流向门：校验主动买卖比(Taker LSR)、持仓量(OI)变化、极端资金费率及盘口深度墙。"""
+        info: Dict[str, Any] = {
+            'enabled': bool(getattr(self, 'derivatives_flow_gate_enabled', False)),
+            'blocked': False,
+            'side': str(trade_side or '').lower(),
+            'reason': '',
+        }
+
+        def _allow(reason: str) -> Dict[str, Any]:
+            info['reason'] = reason
+            return info
+
+        if not info['enabled']:
+            return _allow('衍生品流向门未启用')
+        if not trend_context:
+            return _allow('无趋势上下文(fail-open)')
+        market_state = str(trend_context.get('market_state') or '').upper()
+        if market_state not in ('TREND_UP', 'TREND_DOWN'):
+            return _allow(f'非趋势信号({market_state or "N/A"})不受衍生品流向门限制')
+
+        snap = self._fetch_derivatives_snapshot()
+        if not snap:
+            return _allow('衍生品快照不可用(fail-open)')
+
+        side = info['side']
+        taker_lsr = self._safe_float(snap.get('taker_lsr'), 0.0)
+        oi_change_pct = self._safe_float(snap.get('oi_change_pct'), 0.0)
+        funding_rate = self._safe_float(snap.get('funding_rate'), 0.0)
+        bid_ask_ratio = self._safe_float(snap.get('bid_ask_ratio'), 0.0)
+
+        long_min_lsr = self._safe_float(getattr(self, 'derivatives_long_min_taker_lsr', 0.72), 0.72)
+        short_max_lsr = self._safe_float(getattr(self, 'derivatives_short_max_taker_lsr', 1.38), 1.38)
+        oi_drop_block = self._safe_float(getattr(self, 'derivatives_oi_drop_block_pct', 0.0035), 0.0035)
+        funding_extreme = self._safe_float(getattr(self, 'funding_rate_extreme_block', 0.0004), 0.0004)
+        ob_long_min = self._safe_float(getattr(self, 'orderbook_long_min_bid_ask_ratio', 0.38), 0.38)
+        ob_short_max = self._safe_float(getattr(self, 'orderbook_short_max_bid_ask_ratio', 2.60), 2.60)
+
+        if side == 'long':
+            if taker_lsr > 0 and taker_lsr < long_min_lsr:
+                info['blocked'] = True
+                info['reason'] = (
+                    f'主动买卖比 Taker LSR={taker_lsr:.2f} < {long_min_lsr:.2f}（主动砸盘卖单明显占优），'
+                    '拒绝逆资金流追多'
+                )
+                return info
+            if oi_drop_block > 0 and oi_change_pct <= -oi_drop_block and (taker_lsr <= 0 or taker_lsr < 0.95):
+                info['blocked'] = True
+                info['reason'] = (
+                    f'合约持仓量 OI 近15m下降 {oi_change_pct*100:.2f}% (≤-{oi_drop_block*100:.2f}%) '
+                    f'且主动买盘偏弱(LSR={taker_lsr:.2f})，属空头平仓减仓反抽，拒绝追多'
+                )
+                return info
+            if funding_extreme > 0 and funding_rate >= funding_extreme:
+                info['blocked'] = True
+                info['reason'] = (
+                    f'当前资金费率 {funding_rate*100:.4f}% >= {funding_extreme*100:.4f}%（多头极度拥挤），拒绝高位追多'
+                )
+                return info
+            if bool(getattr(self, 'orderbook_gate_enabled', True)) and bid_ask_ratio > 0 and bid_ask_ratio < ob_long_min:
+                info['blocked'] = True
+                info['reason'] = (
+                    f'盘口前20档买/卖墙比={bid_ask_ratio:.2f} < {ob_long_min:.2f}（上方卖单压盘墙过厚），暂缓开多'
+                )
+                return info
+        elif side == 'short':
+            if taker_lsr > 0 and taker_lsr > short_max_lsr:
+                info['blocked'] = True
+                info['reason'] = (
+                    f'主动买卖比 Taker LSR={taker_lsr:.2f} > {short_max_lsr:.2f}（主动扫货买盘明显占优），'
+                    '拒绝逆资金流追空'
+                )
+                return info
+            if oi_drop_block > 0 and oi_change_pct <= -oi_drop_block and taker_lsr > 1.05:
+                info['blocked'] = True
+                info['reason'] = (
+                    f'合约持仓量 OI 近15m下降 {oi_change_pct*100:.2f}% (≤-{oi_drop_block*100:.2f}%) '
+                    f'且主动买盘占优(LSR={taker_lsr:.2f})，属多头减仓洗盘非真破位，拒绝追空'
+                )
+                return info
+            if funding_extreme > 0 and funding_rate <= -funding_extreme:
+                info['blocked'] = True
+                info['reason'] = (
+                    f'当前资金费率 {funding_rate*100:.4f}% <= -{funding_extreme*100:.4f}%（空头极度拥挤防逼空），拒绝地板追空'
+                )
+                return info
+            if bool(getattr(self, 'orderbook_gate_enabled', True)) and bid_ask_ratio > 0 and bid_ask_ratio > ob_short_max:
+                info['blocked'] = True
+                info['reason'] = (
+                    f'盘口前20档买/卖墙比={bid_ask_ratio:.2f} > {ob_short_max:.2f}（下方买单托盘墙过厚），暂缓开空'
+                )
+                return info
+
+        return _allow(
+            f'衍生品流向健康(LSR={taker_lsr:.2f}, OI变化={oi_change_pct*100:+.2f}%, 费率={funding_rate*100:.4f}%, 盘口比={bid_ask_ratio:.2f})'
+        )
+
+    def _check_layer1_stale_escape(
+        self,
+        position: Dict[str, Any],
+        current_profit_pct: float,
+        context: Optional[Dict[str, Any]],
+    ) -> bool:
+        """第 1 层超时 & 动能转弱微利保本撤退：避免首仓买在反弹顶部横盘数小时后挨瀑布。"""
+        if not bool(getattr(self, 'layer1_stale_escape_enabled', False)):
+            return False
+        if int(getattr(self.state, 'layer', 0) or 0) != 1 or bool(getattr(self.state, 'activated', False)):
+            return False
+        last_fill_str = str(getattr(self.state, 'last_fill_time', '') or '').strip()
+        if not last_fill_str:
+            return False
+        try:
+            fill_dt = datetime.fromisoformat(last_fill_str)
+            held_min = (datetime.now() - fill_dt).total_seconds() / 60.0
+        except Exception:
+            return False
+        stale_min = self._safe_float(getattr(self, 'layer1_stale_escape_minutes', 45.0), 45.0)
+        if held_min < stale_min:
+            return False
+        ultra_min = max(
+            self._safe_float(getattr(self, 'layer1_ultra_stale_escape_minutes', 60.0), 60.0),
+            stale_min,
+        )
+        adx_val = self._safe_float((context or {}).get('adx'), 25.0)
+        if held_min >= ultra_min and (adx_val < 22.0 or held_min >= ultra_min * 1.5):
+            min_profit = self._safe_float(
+                getattr(self, 'layer1_ultra_stale_min_profit_pct', -0.0005),
+                -0.0005,
+            )
+        else:
+            min_profit = self._safe_float(getattr(self, 'layer1_stale_breakeven_pct', 0.0018), 0.0018)
+        if current_profit_pct < min_profit:
+            return False
+        pos_side = str(position.get('side') or getattr(self.state, 'position_side', '') or '').lower()
+        is_counter = bool((context or {}).get('counter_trend', False))
+        rsi = self._safe_float((context or {}).get('rsi'), 50.0)
+        momentum_weak = (
+            is_counter
+            or (pos_side == 'long' and rsi > 0 and rsi < 48.0)
+            or (pos_side == 'short' and rsi > 52.0)
+            or held_min >= stale_min * 2.0
+        )
+        if not momentum_weak:
+            return False
+        print(
+            f"🎯 首仓超时保本撤退触发: 第1层已持仓 {held_min:.0f} 分钟(≥{stale_min:.0f}m)未激活常规止盈且动能转弱，"
+            f"当前收益 {current_profit_pct*100:.2f}% >= 保本线 {min_profit*100:.2f}%，执行微利撤退"
+        )
+        return True
+
     def _build_first_entry_plan(
         self,
         trade_side: str,
@@ -6289,6 +7644,15 @@ class MartinBot:
                 plan['entry_type'] = 'market'
                 plan['entry_price'] = current_price
                 plan['source'] = 'strong_trend_market'
+                return plan
+
+            if self.strong_trend_entry_mode == 'passive_limit':
+                maker_offset = min(max(self.level_offset_pct * 0.5, 0.00015), 0.0003)
+                if side == 'long':
+                    plan['entry_price'] = current_price * (1 - maker_offset)
+                else:
+                    plan['entry_price'] = current_price * (1 + maker_offset)
+                plan['source'] = 'strong_trend_passive_maker'
                 return plan
 
             offset = self.strong_trend_limit_offset_pct
@@ -6378,8 +7742,13 @@ class MartinBot:
 
     def _structure_timeframes_for_layer(self, layer_num: int) -> List[str]:
         candidates: List[str] = [str(self.sr_timeframe)]
-        if layer_num >= 2:
+        if int(layer_num or 1) == 2:
             candidates.append(str(self.timeframe))
+        sr_sec = self._timeframe_seconds(self.sr_timeframe)
+        for fallback_tf in getattr(self, 'sr_fallback_timeframes', ['4h', '1d', '3d', '1w']) or []:
+            tf_str = str(fallback_tf or '').strip()
+            if tf_str and self._timeframe_seconds(tf_str) > sr_sec:
+                candidates.append(tf_str)
 
         unique: List[str] = []
         for timeframe in sorted(candidates, key=self._timeframe_seconds):
@@ -6396,7 +7765,8 @@ class MartinBot:
             return []
 
         df = self.add_indicators(df)
-        window = df.tail(lookback).copy()
+        closed_df = df.iloc[:-1] if len(df) > 1 else df
+        window = closed_df.tail(lookback).copy()
         if window.empty:
             return []
 
@@ -6432,30 +7802,46 @@ class MartinBot:
             for idx in range(start_idx, end_idx + 1):
                 volume_bins[idx] += volume_per_bin
 
+        non_empty = [
+            (idx, volume)
+            for idx, volume in enumerate(volume_bins)
+            if volume > 0
+        ]
+        if not non_empty:
+            return []
+        avg_vol = sum(v for _, v in non_empty) / len(non_empty)
         ranked_bins = sorted(
-            [
-                (idx, volume)
-                for idx, volume in enumerate(volume_bins)
-                if volume > 0
-            ],
+            non_empty,
             key=lambda item: (-item[1], item[0]),
         )
+        major_bins = [item for item in ranked_bins if item[1] >= avg_vol * 1.25][:2]
+        if not major_bins:
+            major_bins = ranked_bins[:1]
         top_levels = [
             price_min + (idx + 0.5) * bin_width
-            for idx, _ in ranked_bins[:5]
+            for idx, _ in major_bins
         ]
-        return self._dedupe_price_levels(top_levels, min_gap_ratio=0.001)
+        return self._dedupe_price_levels(top_levels, min_gap_ratio=0.004)
 
     def find_support_resistance(self, lookback=30, timeframe: Optional[str] = None):
         """
-        返回最近 5 个支撑 / 阻力候选
+        返回支撑 / 阻力候选
         来源：
-        - recent high / low
-        - pivot r1/r2/r3, s1/s2/s3
+        - recent high / low & 5-bar fractal swing highs / lows
+        - pivot r1/r2/r3, s1/s2/s3 (非跨大周期回退时)
+        - Volume Profile 筹码峰
         - EMA20 上下偏移
         """
         timeframe = str(timeframe or self.sr_timeframe)
-        df = self.fetch_ohlcv_df(timeframe=timeframe, limit=lookback + 40)
+        is_htf = self._timeframe_seconds(timeframe) > self._timeframe_seconds(
+            getattr(self, 'sr_timeframe', '1h')
+        )
+        effective_lookback = (
+            max(int(lookback or 30), int(getattr(self, 'sr_htf_lookback', 100) or 100))
+            if is_htf
+            else int(lookback or 30)
+        )
+        df = self.fetch_ohlcv_df(timeframe=timeframe, limit=effective_lookback + 40)
         if df is None:
             return None
 
@@ -6466,8 +7852,21 @@ class MartinBot:
         prev_close = close.shift(1)
 
         closed_df = df.iloc[:-1] if len(df) > 1 else df
-        recent_high = closed_df['high'].tail(lookback).max()
-        recent_low = closed_df['low'].tail(lookback).min()
+        window_df = closed_df.tail(effective_lookback)
+        recent_high = window_df['high'].max()
+        recent_low = window_df['low'].min()
+
+        swing_highs: List[float] = []
+        swing_lows: List[float] = []
+        high_vals = [self._safe_float(v, 0.0) for v in window_df['high'].tolist()]
+        low_vals = [self._safe_float(v, 0.0) for v in window_df['low'].tolist()]
+        for idx in range(2, len(window_df) - 2):
+            h_val = high_vals[idx]
+            l_val = low_vals[idx]
+            if h_val > 0 and h_val >= max(high_vals[idx - 2 : idx]) and h_val >= max(high_vals[idx + 1 : idx + 3]):
+                swing_highs.append(h_val)
+            if l_val > 0 and l_val <= min(low_vals[idx - 2 : idx]) and l_val <= min(low_vals[idx + 1 : idx + 3]):
+                swing_lows.append(l_val)
 
         tr1 = high - low
         tr2 = (high - prev_close).abs()
@@ -6479,6 +7878,11 @@ class MartinBot:
             base_pct=self.structure_min_gap_pct,
             atr_multiplier=self.structure_min_gap_atr_multiplier,
         )
+        if is_htf:
+            structure_gap_ratio = min(
+                structure_gap_ratio,
+                max(self._safe_float(self.structure_min_gap_pct, 0.005) * 1.5, 0.008),
+            )
 
         last = closed_df.iloc[-1]
         pivot = (last['high'] + last['low'] + last['close']) / 3
@@ -6492,13 +7896,21 @@ class MartinBot:
 
         ema20 = close.ewm(span=20, adjust=False).mean().iloc[-1]
 
-        raw_res = [r1, r2, r3, recent_high]
-        raw_sup = [s1, s2, s3, recent_low]
+        if is_htf:
+            # 跨大周期（4h/1d/3d/1w）回退寻址时，只采用真实历史波段高低点与筹码峰，剔除单根K线算出的虚轴点(Pivot)
+            raw_res = [recent_high] + swing_highs
+            raw_sup = [recent_low] + swing_lows
+        else:
+            # 小周期 Pivot 仅保留落在历史真实最高/最低区间内的日内轴点；超出当前周期高低点极值的虚轴点一律剔除，交由大周期真实结构寻址
+            in_range_res = [r for r in (r1, r2, r3) if r <= recent_high]
+            in_range_sup = [s for s in (s1, s2, s3) if s >= recent_low]
+            raw_res = in_range_res + [recent_high] + swing_highs
+            raw_sup = in_range_sup + [recent_low] + swing_lows
         if self.use_ema_structure:
             raw_res.append(ema20 * 1.01)
             raw_sup.append(ema20 * 0.99)
 
-        vp_levels = self._find_volume_profile_levels(timeframe=timeframe)
+        vp_levels = self._find_volume_profile_levels(timeframe=timeframe, lookback=max(100, effective_lookback))
         vp_resistance = [x for x in vp_levels if x > current_price]
         vp_support = [x for x in vp_levels if x < current_price]
         raw_res.extend(vp_resistance)
@@ -6523,8 +7935,8 @@ class MartinBot:
         local_window = closed_df.tail(min(8, len(closed_df)))
         local_high = float(local_window['high'].max()) if len(local_window) > 0 else recent_high
         local_low = float(local_window['low'].min()) if len(local_window) > 0 else recent_low
-        key_res_raw = [x for x in (list(vp_resistance) + [recent_high, local_high]) if x > current_price]
-        key_sup_raw = [x for x in (list(vp_support) + [recent_low, local_low]) if x < current_price]
+        key_res_raw = [x for x in (list(vp_resistance) + [recent_high, local_high] + swing_highs) if x > current_price]
+        key_sup_raw = [x for x in (list(vp_support) + [recent_low, local_low] + swing_lows) if x < current_price]
         key_resistance = self._dedupe_price_levels(
             sorted(set(key_res_raw)),
             min_gap_ratio=structure_gap_ratio,
@@ -6537,6 +7949,7 @@ class MartinBot:
             reverse=True,
         )
 
+        max_cands = 10 if is_htf else 5
         result = {
             'timeframe': timeframe,
             'current_price': current_price,
@@ -6545,16 +7958,33 @@ class MartinBot:
             'vp_levels': vp_levels,
             'vp_resistance': sorted(vp_resistance),
             'vp_support': sorted(vp_support, reverse=True),
-            'key_resistance': key_resistance[:5],
-            'key_support': key_support[:5],
-            'resistance': resistance_candidates[:5],
-            'support': support_candidates[:5]
+            'key_resistance': key_resistance[:max_cands],
+            'key_support': key_support[:max_cands],
+            'resistance': resistance_candidates[:max_cands],
+            'support': support_candidates[:max_cands]
         }
 
-        print(f"📊 支撑阻力[{timeframe}]: 当前价={current_price:.2f}")
-        print(f"  VP结构位: {[f'{x:.2f}' for x in vp_levels]}")
-        print(f"  阻力: {[f'{x:.2f}' for x in result['resistance']]}")
-        print(f"  支撑: {[f'{x:.2f}' for x in result['support']]}")
+        sr_log_cache = getattr(self, '_sr_log_cache', None)
+        if not isinstance(sr_log_cache, dict):
+            sr_log_cache = {}
+            self._sr_log_cache = sr_log_cache
+        sr_sig = (
+            tuple(round(float(x), 0) for x in vp_levels),
+            tuple(round(float(x), 0) for x in result['resistance']),
+            tuple(round(float(x), 0) for x in result['support']),
+        )
+        now_sr = time.time()
+        last_sr_entry = sr_log_cache.get(timeframe)
+        if (
+            not last_sr_entry
+            or last_sr_entry[0] != sr_sig
+            or (now_sr - float(last_sr_entry[1])) >= 300.0
+        ):
+            sr_log_cache[timeframe] = (sr_sig, now_sr)
+            print(f"📊 支撑阻力[{timeframe}]: 当前价={current_price:.2f}")
+            print(f"  VP结构位: {[f'{x:.2f}' for x in vp_levels]}")
+            print(f"  阻力: {[f'{x:.2f}' for x in result['resistance']]}")
+            print(f"  支撑: {[f'{x:.2f}' for x in result['support']]}")
 
         return result
 
@@ -6581,7 +8011,31 @@ class MartinBot:
             else 0.0
         )
         pending_anchor_price = self._safe_float(pending_entry_price, 0.0)
-        min_gap_ratio = max(self._phase_config(phase).get('layer_min_gap_pct', 0.0), 0.0)
+        base_min_gap = max(self._safe_float(self._phase_config(phase).get('layer_min_gap_pct', 0.0), 0.0), 0.0)
+        is_phase2 = str(phase or '').upper() == 'PHASE2'
+        base_depth_layer = (
+            max(int(getattr(self, 'phase_switch_layer', 4) or 4), 2)
+            if is_phase2
+            else 2
+        )
+        depth_scale = 0.25 if int(layer_num or 1) >= 2 else 0.0
+        min_gap_ratio = base_min_gap * (1.0 + max(int(layer_num or 1) - base_depth_layer, 0) * depth_scale)
+        max_gap_base = max(
+            self._safe_float(getattr(self, 'structure_max_layer_gap_pct', 0.032), 0.032),
+            min_gap_ratio * 1.35,
+        )
+        max_gap_ratio = max_gap_base * (1.0 + max(int(layer_num or 1) - 4, 0) * 0.25)
+        far_fallback_candidate = None
+        max_loss_cfg = self._safe_float(getattr(self, 'max_loss_pct', 0.0), 0.0)
+        lev_cfg = max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
+        stop_move_cap = (max_loss_cfg / lev_cfg) * 0.85 if (max_loss_cfg > 0 and avg_price > 0) else 0.0
+
+        def _within_hard_stop(candidate_price: float) -> bool:
+            if stop_move_cap <= 0:
+                return True
+            if side == 'short':
+                return candidate_price < avg_price * (1.0 + stop_move_cap)
+            return candidate_price > avg_price * (1.0 - stop_move_cap)
 
         for timeframe in self._structure_timeframes_for_layer(layer_num):
             sr = self.find_support_resistance(timeframe=timeframe)
@@ -6599,21 +8053,30 @@ class MartinBot:
 
                 max_entry_price = min(current_price, avg_price) * (1 - self.level_offset_pct)
                 valid_prices: List[float] = []
+                in_band_prices: List[float] = []
                 for candidate in candidates:
                     preferred_price = min(candidate * (1 + self.level_offset_pct), max_entry_price)
+                    if not _within_hard_stop(preferred_price):
+                        continue
                     if last_fill_price > 0 and min_gap_ratio > 0:
                         gap_ratio = (last_fill_price - preferred_price) / last_fill_price
                         if gap_ratio < min_gap_ratio:
                             continue
+                        if gap_ratio <= max_gap_ratio:
+                            in_band_prices.append(preferred_price)
+                    else:
+                        in_band_prices.append(preferred_price)
                     valid_prices.append(preferred_price)
-                sticky_price = self._select_sticky_structure_price(
-                    valid_prices,
-                    pending_entry_price=pending_anchor_price,
-                )
-                if sticky_price is not None:
-                    return sticky_price, sr
-                if valid_prices:
-                    return valid_prices[0], sr
+                if in_band_prices:
+                    sticky_price = self._select_sticky_structure_price(
+                        in_band_prices,
+                        pending_entry_price=pending_anchor_price,
+                    )
+                    if sticky_price is not None:
+                        return sticky_price, sr
+                    return in_band_prices[0], sr
+                if valid_prices and far_fallback_candidate is None:
+                    far_fallback_candidate = (valid_prices[0], sr)
                 continue
 
             candidates = sorted(
@@ -6624,22 +8087,51 @@ class MartinBot:
 
             min_entry_price = max(current_price, avg_price) * (1 + self.level_offset_pct)
             valid_prices = []
+            in_band_prices = []
             for candidate in candidates:
                 preferred_price = max(candidate * (1 - self.level_offset_pct), min_entry_price)
+                if not _within_hard_stop(preferred_price):
+                    continue
                 if last_fill_price > 0 and min_gap_ratio > 0:
                     gap_ratio = (preferred_price - last_fill_price) / last_fill_price
                     if gap_ratio < min_gap_ratio:
                         continue
+                    if gap_ratio <= max_gap_ratio:
+                        in_band_prices.append(preferred_price)
+                else:
+                    in_band_prices.append(preferred_price)
                 valid_prices.append(preferred_price)
-            sticky_price = self._select_sticky_structure_price(
-                valid_prices,
-                pending_entry_price=pending_anchor_price,
-            )
-            if sticky_price is not None:
-                return sticky_price, sr
-            if valid_prices:
-                return valid_prices[0], sr
+            if in_band_prices:
+                sticky_price = self._select_sticky_structure_price(
+                    in_band_prices,
+                    pending_entry_price=pending_anchor_price,
+                )
+                if sticky_price is not None:
+                    return sticky_price, sr
+                return in_band_prices[0], sr
+            if valid_prices and far_fallback_candidate is None:
+                far_fallback_candidate = (valid_prices[0], sr)
 
+        if far_fallback_candidate is not None:
+            fb_price, fb_sr = far_fallback_candidate
+            fb_gap = (
+                abs(fb_price - last_fill_price) / last_fill_price
+                if last_fill_price > 0
+                else 0.0
+            )
+            # 计算硬止损价格边界：补仓单绝不能挂在硬止损价之外（否则还没成交就被硬止损砍仓）
+            max_loss = self._safe_float(getattr(self, 'max_loss_pct', 0.0), 0.0)
+            lev = max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
+            beyond_hard_stop = False
+            if max_loss > 0 and avg_price > 0:
+                stop_move_ratio = (max_loss / lev) * 0.85
+                if side == 'short' and fb_price >= avg_price * (1.0 + stop_move_ratio):
+                    beyond_hard_stop = True
+                elif side == 'long' and fb_price <= avg_price * (1.0 - stop_move_ratio):
+                    beyond_hard_stop = True
+            # 若远端结构位超出硬止损边界，放弃远端结构位并回退到 ATR 合理间距补仓，避免挂单永远无法成交就被硬止损砍仓
+            if not beyond_hard_stop:
+                return fb_price, fb_sr
         return None, last_sr
 
     def _select_atr_entry_price(self, side: str, layer_num: int, current_price: float, avg_price: float):
@@ -6766,6 +8258,9 @@ class MartinBot:
             current_profit_pct, activate_pct, source="WS"
         )
         if best_profit_pct is None:
+            self._maybe_arm_pre_tp_breakeven(position, current_profit_pct, source="WS")
+            if self._check_layer1_stale_escape(position, current_profit_pct, context):
+                self._execute_exit_pipeline("WS 首仓超时保本撤退，执行总平仓", position)
             return
 
         # activated 是当前持仓周期内的粘性状态。即使后续指标上下文缺失、
@@ -6785,6 +8280,31 @@ class MartinBot:
         )
         drawdown = best_profit_pct - current_profit_pct
         max_drawdown = trail_ratio * best_profit_pct
+        min_abs_dd = self._safe_float(
+            getattr(self, 'trailing_min_abs_drawdown_pct', 0.0), 0.0
+        )
+        fee_lock_floor = max(
+            2.0
+            * max(self._safe_float(getattr(self, 'fee_rate', 0.0005), 0.0005), 0.0)
+            * max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
+            + 0.0002,
+            0.0032,
+        )
+        cfg_lock_floor = (
+            self._safe_float(getattr(self, 'trailing_profit_lock_floor_pct', 0.0), 0.0)
+            if int(getattr(self.state, 'layer', 1) or 1) == 1
+            else 0.0
+        )
+        # 若为贴近支撑/阻力墙提前激活（峰值尚低于常规激活下限），避免硬保底锁把允许回撤掐死到 0.03% 导致秒洗
+        min_early_buffer = max(min_abs_dd, 0.0015)
+        reg_act_min = self._safe_float(getattr(self, 'trailing_activation_min_pct', 0.0), 0.0)
+        if cfg_lock_floor > 0 and reg_act_min > 0 and best_profit_pct < reg_act_min:
+            cfg_lock_floor = min(cfg_lock_floor, max(fee_lock_floor, best_profit_pct - min_early_buffer))
+        lock_floor = max(fee_lock_floor, cfg_lock_floor)
+        if min_abs_dd > 0 and best_profit_pct > lock_floor:
+            max_drawdown = max(max_drawdown, min(min_abs_dd, best_profit_pct - lock_floor))
+        if cfg_lock_floor > 0 and best_profit_pct > cfg_lock_floor:
+            max_drawdown = min(max_drawdown, best_profit_pct - cfg_lock_floor)
 
         if best_profit_pct > 0 and drawdown >= max_drawdown:
             print(
@@ -6796,7 +8316,12 @@ class MartinBot:
 
         if context is None:
             return
-        if self.state.position_side == 'short':
+        if self.state.bot_state != 'IN_STRATEGY':
+            return
+        pos_side = str(position.get('side') or self.state.position_side or '').lower()
+        if pos_side not in ('long', 'short'):
+            return
+        if pos_side == 'short':
             should_close = current_price > context['trail_price']
         else:
             should_close = current_price < context['trail_price']
@@ -6857,6 +8382,9 @@ class MartinBot:
                 current_profit_pct, activate_pct, source="轮询"
             )
             if best_profit_pct is None:
+                self._maybe_arm_pre_tp_breakeven(position, current_profit_pct, source="轮询")
+                if self._check_layer1_stale_escape(position, current_profit_pct, context):
+                    return True
                 print(
                     f"⏳ 等待激活: 当前收益 {current_profit_pct*100:.2f}% "
                     f"/ 阈值 {activate_pct*100:.2f}% "
@@ -6878,6 +8406,30 @@ class MartinBot:
             if best_profit_pct > 0:
                 drawdown = best_profit_pct - current_profit_pct
                 max_drawdown = trail_ratio * best_profit_pct
+                min_abs_dd = self._safe_float(
+                    getattr(self, 'trailing_min_abs_drawdown_pct', 0.0), 0.0
+                )
+                fee_lock_floor = max(
+                    2.0
+                    * max(self._safe_float(getattr(self, 'fee_rate', 0.0005), 0.0005), 0.0)
+                    * max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
+                    + 0.0002,
+                    0.0032,
+                )
+                cfg_lock_floor = (
+                    self._safe_float(getattr(self, 'trailing_profit_lock_floor_pct', 0.0), 0.0)
+                    if int(getattr(self.state, 'layer', 1) or 1) == 1
+                    else 0.0
+                )
+                min_early_buffer = max(min_abs_dd, 0.0015)
+                reg_act_min = self._safe_float(getattr(self, 'trailing_activation_min_pct', 0.0), 0.0)
+                if cfg_lock_floor > 0 and reg_act_min > 0 and best_profit_pct < reg_act_min:
+                    cfg_lock_floor = min(cfg_lock_floor, max(fee_lock_floor, best_profit_pct - min_early_buffer))
+                lock_floor = max(fee_lock_floor, cfg_lock_floor)
+                if min_abs_dd > 0 and best_profit_pct > lock_floor:
+                    max_drawdown = max(max_drawdown, min(min_abs_dd, best_profit_pct - lock_floor))
+                if cfg_lock_floor > 0 and best_profit_pct > cfg_lock_floor:
+                    max_drawdown = min(max_drawdown, best_profit_pct - cfg_lock_floor)
                 if drawdown >= max_drawdown:
                     print(
                         f"🔴 回撤保护触发: 回撤 {drawdown*100:.2f}% "
@@ -6953,6 +8505,22 @@ class MartinBot:
         cooldown_result = self._reentry_cooldown_check(trade_side)
         if cooldown_result.get('blocked'):
             print(f"⏸ 冷却期拦截首仓: {cooldown_result.get('reason')}")
+            return False
+        wave_reset_result = self._wave_reset_gate_check(trade_side, trend_context)
+        if wave_reset_result.get('blocked'):
+            print(f"⏸ 波段重置拦截首仓: {wave_reset_result.get('reason')}")
+            return False
+        htf_result = self._htf_trend_gate_check(trade_side, trend_context)
+        if htf_result.get('blocked'):
+            print(f"⏸ 大周期趋势拦截首仓: {htf_result.get('reason')}")
+            return False
+        vol_result = self._volume_flow_gate_check(trade_side, trend_context)
+        if vol_result.get('blocked'):
+            print(f"⏸ 量能确认拦截首仓: {vol_result.get('reason')}")
+            return False
+        deriv_result = self._derivatives_flow_gate_check(trade_side, trend_context)
+        if deriv_result.get('blocked'):
+            print(f"⏸ 衍生品流向拦截首仓: {deriv_result.get('reason')}")
             return False
         rsi_result = self._rsi_extreme_gate_check(trade_side, trend_context)
         if rsi_result.get('blocked'):
@@ -7893,6 +9461,8 @@ class MartinBot:
         print("\n" + "=" * 60)
         print("🤖 BITGET 马丁策略机器人（最终版）")
         print(f"  交易所: {getattr(self.exchange, 'name', 'Bitget')}")
+        if getattr(self, "active_profile", ""):
+            print(f"  策略档位: {self.active_profile}")
         print(f"  交易对: {self.symbol}")
         print(f"  杠杆: {self.leverage}X")
         print(
@@ -8384,6 +9954,43 @@ class MartinBot:
     # =========================================================
     # CLI
     # =========================================================
+    def switch_profile(self, target_profile: str) -> str:
+        alias_map = {
+            '9layer': 'conservative_3x_9layer',
+            '3x': 'conservative_3x_9layer',
+            'conservative': 'conservative_3x_9layer',
+            'conservative_3x_9layer': 'conservative_3x_9layer',
+            'plan_a': 'plan_a_5x_5layer',
+            '5layer': 'plan_a_5x_5layer',
+            '5x': 'plan_a_5x_5layer',
+            'plan_a_5x_5layer': 'plan_a_5x_5layer',
+            '3x7': 'plan_a_3x_7layer',
+            '7layer': 'plan_a_3x_7layer',
+            'plan_a_3x': 'plan_a_3x_7layer',
+            'plan_a_3x_7layer': 'plan_a_3x_7layer',
+            'plan_b': 'plan_b_5x_4layer',
+            '4layer': 'plan_b_5x_4layer',
+            'plan_b_5x_4layer': 'plan_b_5x_4layer',
+        }
+        key = alias_map.get(str(target_profile or '').strip().lower(), str(target_profile or '').strip())
+        cfg_file = getattr(self, 'config_path', ROOT / 'config' / 'config.json')
+        with open(cfg_file, 'r', encoding='utf-8') as f:
+            raw_cfg = json.load(f)
+        profiles = raw_cfg.get('profiles') or {}
+        if key not in profiles:
+            raise ValueError(f"未知策略档位: {target_profile}，可选: {list(profiles.keys())}")
+        prof = profiles[key]
+        raw_cfg['active_profile'] = key
+        for k, v in prof.items():
+            if k != 'description':
+                raw_cfg[k] = v
+        with open(cfg_file, 'w', encoding='utf-8') as f:
+            json.dump(raw_cfg, f, indent=2, ensure_ascii=False)
+            f.write('\n')
+        print(f"🎛️ 已切换策略档位至 [{key}]: {prof.get('description', '')}")
+        print(f"   杠杆={raw_cfg['leverage']}X | 首仓比例={raw_cfg['first_order_ratio']*100:.2f}% | 最大层数={raw_cfg['max_layers']} | 硬止损=-{raw_cfg['max_loss_pct']*100:.1f}% ROE")
+        return key
+
     def main(self):
         parser = argparse.ArgumentParser(description='BITGET 马丁策略机器人（最终版）')
         parser.add_argument('--run', action='store_true', help='运行机器人')
@@ -8391,9 +9998,17 @@ class MartinBot:
         parser.add_argument('--position', action='store_true', help='查询持仓')
         parser.add_argument('--trend', action='store_true', help='趋势分析')
         parser.add_argument('--sync', action='store_true', help='同步交易所状态到本地状态')
+        parser.add_argument(
+            '--switch-profile',
+            type=str,
+            default='',
+            help='一键切换策略档位 (conservative_3x_9layer / plan_a_5x_5layer / plan_b_5x_4layer 或简写 9layer / plan_a / plan_b)',
+        )
         args = parser.parse_args()
 
-        if args.run:
+        if args.switch_profile:
+            self.switch_profile(args.switch_profile)
+        elif args.run:
             self.run()
         elif args.balance:
             self.setup_account()

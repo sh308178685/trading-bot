@@ -61,6 +61,7 @@ class GateOrderTradeSafetyMixin:
         current_profit_pct: Optional[float] = None,
         best_profit_pct: Optional[float] = None,
         trail_ratio: Optional[float] = None,
+        override_lock_profit_pct: Optional[float] = None,
     ) -> Optional[Dict[str, float]]:
         """Arm Gate protection immediately once trailing TP is activated.
 
@@ -74,11 +75,17 @@ class GateOrderTradeSafetyMixin:
         Existing stops are never loosened by this method: the core
         ``_should_update_protective_stop`` gate still accepts only tighter prices.
         """
+        extra_kw = (
+            {"override_lock_profit_pct": override_lock_profit_pct}
+            if override_lock_profit_pct is not None
+            else {}
+        )
         target = super()._protective_stop_target(
             position,
             current_profit_pct=current_profit_pct,
             best_profit_pct=best_profit_pct,
             trail_ratio=trail_ratio,
+            **extra_kw,
         )
         if target is not None or not self._is_gate_exchange() or current_profit_pct is None:
             return target
@@ -97,6 +104,7 @@ class GateOrderTradeSafetyMixin:
             current_profit_pct=None,
             best_profit_pct=best_profit_pct,
             trail_ratio=trail_ratio,
+            **extra_kw,
         )
         if not desired:
             return None
