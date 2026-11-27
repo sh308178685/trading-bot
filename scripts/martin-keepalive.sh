@@ -1,9 +1,10 @@
 #!/bin/bash
 # 马丁机器人 + 面板 保活脚本
-PIDFILE="/root/clawd/skills/bitget-pro-trader/data/martin.pid"
-DASH_PIDFILE="/root/clawd/skills/bitget-pro-trader/data/martin-dashboard.pid"
-LOGDIR="/root/clawd/skills/bitget-pro-trader/logs"
-HOMEDIR="/root/clawd/skills/bitget-pro-trader"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOMEDIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PIDFILE="$HOMEDIR/data/martin.pid"
+DASH_PIDFILE="$HOMEDIR/data/martin-dashboard.pid"
+LOGDIR="$HOMEDIR/logs"
 
 mkdir -p "$LOGDIR"
 

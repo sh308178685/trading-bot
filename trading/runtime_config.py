@@ -11,13 +11,22 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_FILE = ROOT / "config" / "config.json"
 ENV_CONFIG_KEYS: dict[str, tuple[str, ...]] = {
-    "apiKey": ("BITGET_API_KEY", "MARTIN_BITGET_API_KEY"),
+    "apiKey": (
+        "GATE_API_KEY",
+        "MARTIN_GATE_API_KEY",
+        "BITGET_API_KEY",
+        "MARTIN_BITGET_API_KEY",
+    ),
     "secretKey": (
+        "GATE_SECRET_KEY",
+        "GATE_API_SECRET",
+        "MARTIN_GATE_SECRET_KEY",
         "BITGET_SECRET_KEY",
         "BITGET_API_SECRET",
         "MARTIN_BITGET_SECRET_KEY",
     ),
     "passphrase": (
+        "GATE_PASSPHRASE",
         "BITGET_PASSPHRASE",
         "BITGET_API_PASSPHRASE",
         "MARTIN_BITGET_PASSPHRASE",
@@ -53,6 +62,20 @@ def apply_env_overrides(config: dict[str, Any]) -> dict[str, Any]:
         env_value = _resolve_env_value(env_keys)
         if env_value is not None:
             resolved[config_key] = env_value
+    return resolved
+
+
+def resolve_active_profile_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Overlay ``profiles[active_profile]`` onto a copy of ``config``."""
+    resolved = dict(config or {})
+    active_profile = str(resolved.get("active_profile") or "").strip()
+    profiles = resolved.get("profiles")
+    if active_profile and isinstance(profiles, dict) and active_profile in profiles:
+        prof_data = profiles.get(active_profile)
+        if isinstance(prof_data, dict):
+            for key, value in prof_data.items():
+                if key != "description":
+                    resolved[key] = value
     return resolved
 
 

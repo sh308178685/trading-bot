@@ -154,10 +154,17 @@ class GateWebSocketClient:
             return deepcopy(self._status)
 
     def is_fresh(self, channel: str) -> bool:
-        last_message = self.snapshot().get(channel, {}).get("last_message_at")
-        if not last_message:
+        chan = self.snapshot().get(channel, {})
+        last_message = float(chan.get("last_message_at") or 0.0)
+        if last_message <= 0:
             return False
-        return (time.time() - last_message) <= self.fresh_seconds
+        now = time.time()
+        # 必须收到过真实业务推送且未超长静默，同时最近一次下行消息或服务端 Pong 在新鲜窗口内
+        max_ticker_silence = max(self.fresh_seconds * 4.0, 60.0)
+        if (now - last_message) > max_ticker_silence:
+            return False
+        last_inbound = max(last_message, float(chan.get("last_pong_at") or 0.0))
+        return (now - last_inbound) <= self.fresh_seconds
 
     def get_ticker(self, inst_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -216,7 +223,10 @@ class GateWebSocketClient:
                 ) as websocket:
                     self._connection = websocket
                     self._set_channel_state("public", connected=True, last_error=None, bump_reconnect=True)
+                    now_connected = time.time()
                     with self._lock:
+                        self._status["public"]["connected_at"] = now_connected
+                        self._status["public"]["last_pong_at"] = now_connected
                         self._status["public"]["subscriptions"] = [f"futures.tickers:{self.inst_id}"]
                     await self._subscribe(websocket)
                     ping_task = asyncio.create_task(self._ping_loop(websocket))
@@ -250,10 +260,23 @@ class GateWebSocketClient:
         await websocket.send(json.dumps(payload))
 
     async def _ping_loop(self, websocket: Any) -> None:
+        pong_timeout = max(self.fresh_seconds * 2.5, 35.0)
         while not self._stop_event.is_set():
             await asyncio.sleep(15)
-            await websocket.send(json.dumps({"time": int(time.time()), "channel": "futures.ping"}))
-            self._touch("public")
+            now = time.time()
+            with self._lock:
+                pub = self._status.get("public", {})
+                last_inbound = max(
+                    float(pub.get("last_message_at") or 0.0),
+                    float(pub.get("last_pong_at") or 0.0),
+                    float(pub.get("connected_at") or 0.0),
+                )
+            if last_inbound > 0 and (now - last_inbound) > pong_timeout:
+                self._set_channel_state("public", connected=False, last_error="ws pong timeout")
+                with contextlib.suppress(Exception):
+                    await websocket.close()
+                break
+            await websocket.send(json.dumps({"time": int(now), "channel": "futures.ping"}))
 
     def _handle_raw_message(self, raw_message: Any) -> None:
         try:
@@ -294,6 +317,8 @@ class GateWebSocketClient:
 
 class GateExchangeAdapter(ExchangeAdapter):
     """REST adapter for Gate API v4 USDT perpetual futures."""
+
+    _supports_position_hint = True
 
     def __init__(self, config: dict[str, Any]):
         super().__init__(config)
@@ -449,6 +474,10 @@ class GateExchangeAdapter(ExchangeAdapter):
                 item["reduceOnly"] = bool(initial.get("is_reduce_only"))
             elif "reduce_only" in initial:
                 item["reduceOnly"] = bool(initial.get("reduce_only"))
+            elif "is_close" in info and bool(info.get("is_close")):
+                item["reduceOnly"] = True
+            elif "close_size" in info and abs(_number(info.get("close_size"))) > 0:
+                item["reduceOnly"] = True
         if item.get("triggerPrice") is not None or info.get("trigger"):
             item["type"] = "trigger"
             item["triggerOrderId"] = str(item.get("id") or info.get("id") or "")
@@ -701,16 +730,24 @@ class GateExchangeAdapter(ExchangeAdapter):
             options["clientOrderId"] = client_oid
         return self.create_trigger_order(symbol, side, _number(position["contracts"]), trigger_price, execute_price or None, trigger_type, "market" if not execute_price else "limit", options, trigger_direction="take_profit")
 
-    def place_position_stop_loss(self, symbol: str, hold_side: str, trigger_price: float, trigger_type: str = "mark_price", execute_price: float | None = 0.0, client_oid: str | None = None) -> dict[str, Any]:
-        positions = self.fetch_positions([symbol])
-        position = next((row for row in positions if _number(row.get("contracts")) > 0 and row.get("side") == hold_side), None)
-        if not position:
+    def place_position_stop_loss(self, symbol: str, hold_side: str, trigger_price: float, trigger_type: str = "mark_price", execute_price: float | None = 0.0, client_oid: str | None = None, position: dict[str, Any] | None = None) -> dict[str, Any]:
+        resolved_pos = (
+            position
+            if isinstance(position, dict)
+            and _number(position.get("contracts")) > 0
+            and str(position.get("side") or "").lower() == str(hold_side or "").lower()
+            else None
+        )
+        if resolved_pos is None:
+            positions = self.fetch_positions([symbol])
+            resolved_pos = next((row for row in positions if _number(row.get("contracts")) > 0 and row.get("side") == hold_side), None)
+        if not resolved_pos:
             raise RuntimeError("Cannot place Gate stop loss without an active position")
         side = "sell" if hold_side == "long" else "buy"
         options: dict[str, Any] = {"reduceOnly": True}
         if client_oid:
             options["clientOrderId"] = client_oid
-        return self.create_trigger_order(symbol, side, _number(position["contracts"]), trigger_price, execute_price or None, trigger_type, "market" if not execute_price else "limit", options)
+        return self.create_trigger_order(symbol, side, _number(resolved_pos["contracts"]), trigger_price, execute_price or None, trigger_type, "market" if not execute_price else "limit", options)
 
     def modify_tpsl_order(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         # The strategy already cancels and recreates on modification failure. Gate's amend endpoint has a

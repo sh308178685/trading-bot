@@ -147,11 +147,18 @@ def classify_and_record_event(
 
 
 class TeeStream:
-    def __init__(self, primary, log_handle, heartbeat_sec: float = 300.0):
+    def __init__(
+        self,
+        primary,
+        log_handle,
+        heartbeat_sec: float = 300.0,
+        events_file: Optional[Path] = None,
+    ):
         self.primary = primary
         self.log_handle = log_handle
         self._martin_is_tee = True
         self.heartbeat_sec = max(float(heartbeat_sec), 30.0)
+        self.events_file = events_file
         self._line_buf = ""
         self._category_state: Dict[str, Tuple[str, float]] = {}
         self._gate_dedupe_state: Dict[str, Any] = {}
@@ -190,6 +197,8 @@ class TeeStream:
             ("existing_add", "📋 当前已有 "),
             ("compat_wait", "📊 趋势与挂单方向兼容"),
             ("gate_pause", "⏸ "),
+            ("phase1_cap_wait", "⚠️ 已达 PHASE1 阶段上限"),
+            ("max_layer_wait", "⚠️ 已达最后一层 "),
         )
         for cat, prefix in poll_categories:
             if s.startswith(prefix):
@@ -231,11 +240,12 @@ class TeeStream:
         self._line_buf = parts.pop()
         out_chunks: List[str] = []
         for raw_line in parts:
-            classify_and_record_event(
-                raw_line,
-                events_file=EVENTS_FILE,
-                gate_dedupe_state=self._gate_dedupe_state,
-            )
+            if self.events_file is not None:
+                classify_and_record_event(
+                    raw_line,
+                    events_file=self.events_file,
+                    gate_dedupe_state=self._gate_dedupe_state,
+                )
             if self._should_emit_line(raw_line):
                 out_chunks.append(raw_line + "\n")
 
@@ -251,11 +261,12 @@ class TeeStream:
         if self._line_buf:
             raw_line = self._line_buf
             self._line_buf = ""
-            classify_and_record_event(
-                raw_line,
-                events_file=EVENTS_FILE,
-                gate_dedupe_state=self._gate_dedupe_state,
-            )
+            if self.events_file is not None:
+                classify_and_record_event(
+                    raw_line,
+                    events_file=self.events_file,
+                    gate_dedupe_state=self._gate_dedupe_state,
+                )
             if self._should_emit_line(raw_line):
                 self.primary.write(raw_line)
                 self.log_handle.write(raw_line)
@@ -313,8 +324,8 @@ def configure_runtime_logging() -> Path:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     _prune_old_runtime_logs(max_keep=10)
     _LOG_FILE_HANDLE = open(log_file, "a", encoding="utf-8", buffering=1)
-    sys.stdout = TeeStream(sys.stdout, _LOG_FILE_HANDLE, heartbeat_sec=300.0)
-    sys.stderr = TeeStream(sys.stderr, _LOG_FILE_HANDLE, heartbeat_sec=300.0)
+    sys.stdout = TeeStream(sys.stdout, _LOG_FILE_HANDLE, heartbeat_sec=300.0, events_file=EVENTS_FILE)
+    sys.stderr = TeeStream(sys.stderr, _LOG_FILE_HANDLE, heartbeat_sec=300.0, events_file=EVENTS_FILE)
     atexit.register(_close_runtime_log)
     print(f"📝 运行日志已写入: {log_file} (精简心跳模式 + 事件账本 {EVENTS_FILE})")
     return log_file
@@ -579,6 +590,15 @@ class MartinBot:
             self._safe_float(self.config.get('orderbook_short_max_bid_ask_ratio', 2.60), 2.60),
             1.0,
         )
+        self.orderbook_wall_cooldown_sec = max(
+            self._safe_float(self.config.get('orderbook_wall_cooldown_sec', 180.0), 180.0),
+            0.0,
+        )
+        self.orderbook_wall_clear_confirm_polls = max(
+            1,
+            int(self._safe_float(self.config.get('orderbook_wall_clear_confirm_polls', 2), 2)),
+        )
+        self._orderbook_wall_memory: Dict[str, Dict[str, Any]] = {}
         self._derivatives_snapshot_cache: Optional[Dict[str, Any]] = None
         # SR 入场闸门：趋势信号贴近关键支撑/阻力时不追入，等有效破位再进
         self.sr_entry_gate_enabled = bool(self.config.get('sr_entry_gate_enabled', True))
@@ -665,6 +685,22 @@ class MartinBot:
         self.dynamic_sizing_max_scale = max(
             self._safe_float(self.config.get('dynamic_sizing_max_scale', 1.50), 1.50),
             1.0,
+        )
+        # 多层解套移动止损（先保本锁+0.26%，再按28%呼吸空间步步上移吃大波段）
+        self.multi_layer_trailing_stop_enabled = bool(
+            self.config.get('multi_layer_trailing_stop_enabled', False)
+        )
+        self.multi_layer_trailing_drawdown_ratio = min(
+            max(self._safe_float(self.config.get('multi_layer_trailing_drawdown_ratio', 0.28), 0.28), 0.16),
+            0.40,
+        )
+        self.multi_layer_breakeven_lock_pct = max(
+            self._safe_float(self.config.get('multi_layer_breakeven_lock_pct', 0.0026), 0.0026),
+            0.0,
+        )
+        self.multi_layer_trailing_min_buffer_pct = max(
+            self._safe_float(self.config.get('multi_layer_trailing_min_buffer_pct', 0.0024), 0.0024),
+            0.0,
         )
         self.trailing_min_abs_drawdown_pct = max(
             self._safe_float(
@@ -882,6 +918,17 @@ class MartinBot:
         self.use_ema_structure = bool(self.config.get('use_ema_structure', False))
 
         self.fee_rate = self.config.get('fee_rate', 0.0005)         # taker 0.05%
+        self.maker_fee_rate = max(
+            self._safe_float(self.config.get('maker_fee_rate', 0.0002), 0.0002),
+            0.0,
+        )
+        self.exit_maker_first_enabled = bool(
+            self.config.get('exit_maker_first_enabled', True)
+        )
+        self.exit_maker_wait_seconds = min(
+            max(self._safe_float(self.config.get('exit_maker_wait_seconds', 3.5), 3.5), 0.5),
+            10.0,
+        )
         self.max_loss_pct = self.config.get('max_loss_pct', 0.50)   # -50%
         default_protective_floor = max(2 * self.fee_rate * max(float(self.leverage), 1.0) + 0.002, 0.005)
         self.protective_stop_enabled = bool(self.config.get('protective_stop_enabled', True))
@@ -978,6 +1025,12 @@ class MartinBot:
         self._live_snapshot_cache: Dict[str, Any] = {}
         self._state_sync_required = False
         self._state_sync_reason = ""
+        self._pending_exit_prefer_maker = False
+        self._protective_stop_retry_after = 0.0
+        self._protective_stop_fail_streak = 0
+        self._stale_protective_stop_ids: List[str] = []
+        self._last_exit_fill_price = 0.0
+        self._last_exit_fill_ts = 0.0
 
         self.exchange = self._init_exchange()
         self.markets = None
@@ -1159,6 +1212,15 @@ class MartinBot:
             return float(self.exchange.price_to_precision(self.symbol, price))
         except Exception:
             return price
+
+    def _price_step(self) -> float:
+        try:
+            step = self._safe_float((self._market().get('precision') or {}).get('price'), 0.0)
+            if step > 0:
+                return step
+        except Exception:
+            pass
+        return self._safe_float(getattr(self, 'price_precision', 0.0), 0.0)
 
     def _layer_price_to_safe_precision(
         self,
@@ -1456,6 +1518,15 @@ class MartinBot:
             has_local_stop = bool(
                 order_id or client_oid or self.state.protective_stop_active
             )
+            stale_ids = list(getattr(self, '_stale_protective_stop_ids', []) or [])
+            if remote and stale_ids:
+                remaining_stale: List[str] = []
+                for sid in stale_ids:
+                    try:
+                        self.exchange.cancel_position_stop_loss(self.symbol, order_id=sid)
+                    except Exception:
+                        remaining_stale.append(sid)
+                self._stale_protective_stop_ids = remaining_stale
 
             if remote and (force_all or has_local_stop):
                 try:
@@ -1474,6 +1545,9 @@ class MartinBot:
                     # 远端取消没有得到成功确认时必须保留本地身份，供下一轮重试。
                     print(f"⚠️ 取消保护止损失败，保留远端订单身份: {exc}")
                     return False
+
+            self._protective_stop_retry_after = 0.0
+            self._protective_stop_fail_streak = 0
 
             changed = False
             with self.state_lock:
@@ -1671,7 +1745,11 @@ class MartinBot:
         )
         if peak_pct < trigger_pct:
             return False
-        if self._safe_float(current_profit_pct, 0.0) <= lock_pct + 0.0005:
+        effective_now = self._safe_float(current_profit_pct, 0.0)
+        conservative_fn = getattr(self, '_gate_conservative_profit_pct', None)
+        if callable(conservative_fn):
+            effective_now = self._safe_float(conservative_fn(position, effective_now), effective_now)
+        if effective_now <= lock_pct + 0.0005:
             return False
         if getattr(self.state, 'protective_stop_active', False) and self._safe_float(
             getattr(self.state, 'protective_stop_price', 0.0), 0.0
@@ -1697,6 +1775,8 @@ class MartinBot:
     ) -> bool:
         if not self.protective_stop_enabled or self._exit_in_progress.is_set():
             return False
+        if not force and time.time() < self._safe_float(getattr(self, '_protective_stop_retry_after', 0.0), 0.0):
+            return False
 
         try:
             with self.action_lock:
@@ -1705,6 +1785,15 @@ class MartinBot:
                     or self.state.bot_state != 'IN_STRATEGY'
                 ):
                     return False
+                stale_ids = list(getattr(self, '_stale_protective_stop_ids', []) or [])
+                if stale_ids:
+                    left_stale: List[str] = []
+                    for sid in stale_ids:
+                        try:
+                            self.exchange.cancel_position_stop_loss(self.symbol, order_id=sid)
+                        except Exception:
+                            left_stale.append(sid)
+                    self._stale_protective_stop_ids = left_stale
                 live_position = self.get_active_position()
                 if live_position is self._POSITION_API_ERROR or not live_position:
                     return False
@@ -1736,6 +1825,15 @@ class MartinBot:
                 order_id = self.state.protective_stop_order_id or None
                 current_client_oid = self.state.protective_stop_client_oid or None
                 response_client_oid = current_client_oid
+                pos_hint_kw = (
+                    {'position': live_position}
+                    if bool(getattr(self.exchange, '_supports_position_hint', False))
+                    else {}
+                )
+                is_gate = bool(
+                    callable(getattr(self, '_is_gate_exchange', None))
+                    and self._is_gate_exchange()
+                )
                 if order_id or current_client_oid:
                     try:
                         response = self.exchange.modify_tpsl_order(
@@ -1748,7 +1846,56 @@ class MartinBot:
                             size="",
                         )
                     except Exception:
-                        # 取消必须先得到明确成功；失败会直接跳到外层并保留旧身份。
+                        if is_gate:
+                            # Gate 价格条件单支持并存：先挂更紧的新 reduce-only 保护单，成功后再撤旧单，彻底消除裸奔窗口
+                            response_client_oid = self._new_client_order_id()
+                            response = self.exchange.place_position_stop_loss(
+                                self.symbol,
+                                hold_side=str(target['hold_side']),
+                                trigger_price=target['trigger_price'],
+                                trigger_type=self.protective_stop_trigger_type,
+                                execute_price=self.protective_stop_execute_price,
+                                client_oid=response_client_oid,
+                                **pos_hint_kw,
+                            )
+                            response = response or {}
+                            new_order_id = str(response.get('id') or "")
+                            new_client_oid = str(
+                                response.get('clientOrderId') or response_client_oid or ""
+                            )
+                            with self.state_lock:
+                                self.state.protective_stop_active = True
+                                self.state.protective_stop_order_id = new_order_id
+                                self.state.protective_stop_client_oid = new_client_oid
+                                self.state.protective_stop_price = self._safe_float(target['trigger_price'], 0.0)
+                            self._save_runtime_state()
+                            try:
+                                cancel_result = self.exchange.cancel_position_stop_loss(
+                                    self.symbol,
+                                    order_id=order_id,
+                                    client_oid=current_client_oid,
+                                )
+                                if isinstance(cancel_result, dict) and cancel_result.get('alreadyAbsent'):
+                                    print(
+                                        f"ℹ️ 旧保护止损已不存在，新保护单已接管: "
+                                        f"oldOrderId={order_id or '--'} -> newOrderId={new_order_id or '--'}"
+                                    )
+                            except Exception as cancel_exc:
+                                if order_id and order_id != new_order_id:
+                                    stale_list = list(getattr(self, '_stale_protective_stop_ids', []) or [])
+                                    if order_id not in stale_list:
+                                        stale_list.append(order_id)
+                                    self._stale_protective_stop_ids = stale_list
+                                print(f"⚠️ 新保护单已生效，撤旧保护单延迟至下轮清理: {cancel_exc}")
+                            self._protective_stop_retry_after = 0.0
+                            self._protective_stop_fail_streak = 0
+                            self._write_live_snapshot(force=True, include_market=False)
+                            print(
+                                f"🛡️ {reason}: 已挂保护止损 {target['side']} "
+                                f"@ {target['trigger_price']:.2f}，锁定收益下限 {target['locked_profit_pct']*100:.2f}%"
+                            )
+                            return True
+                        # 非 Gate 仓位止损接口保持先撤后挂幂等契约
                         cancel_result = self.exchange.cancel_position_stop_loss(
                             self.symbol,
                             order_id=order_id,
@@ -1773,6 +1920,7 @@ class MartinBot:
                             trigger_type=self.protective_stop_trigger_type,
                             execute_price=self.protective_stop_execute_price,
                             client_oid=response_client_oid,
+                            **pos_hint_kw,
                         )
                 else:
                     response_client_oid = self._new_client_order_id()
@@ -1783,6 +1931,7 @@ class MartinBot:
                         trigger_type=self.protective_stop_trigger_type,
                         execute_price=self.protective_stop_execute_price,
                         client_oid=response_client_oid,
+                        **pos_hint_kw,
                     )
 
                 response = response or {}
@@ -1796,8 +1945,14 @@ class MartinBot:
                     self.state.protective_stop_client_oid = new_client_oid
                     self.state.protective_stop_price = self._safe_float(target['trigger_price'], 0.0)
                 self._save_runtime_state()
+                self._protective_stop_retry_after = 0.0
+                self._protective_stop_fail_streak = 0
         except Exception as exc:
-            print(f"⚠️ 挂保护止损失败: {exc}")
+            streak = int(getattr(self, '_protective_stop_fail_streak', 0) or 0) + 1
+            self._protective_stop_fail_streak = streak
+            backoff_sec = min(2.0 * (2 ** min(max(streak - 1, 0), 3)), 16.0)
+            self._protective_stop_retry_after = time.time() + backoff_sec
+            print(f"⚠️ 挂保护止损失败(冷却{backoff_sec:.0f}s后重试): {exc}")
             return False
         self._write_live_snapshot(force=True, include_market=False)
         print(
@@ -3091,31 +3246,15 @@ class MartinBot:
         if phase_layer_index < 0 or phase_layer_index >= len(layer_multipliers):
             print(f"⚠️ 当前阶段 {phase} 未配置第{layer_num}层倍率，跳过加仓")
             return None
-        base_desired_margin = base_equity * phase_cfg['first_order_ratio'] * layer_multipliers[phase_layer_index]
-        desired_margin = base_desired_margin
-        dynamic_sizing_note = ""
-        if (
-            bool(getattr(self, 'dynamic_target_avg_sizing_enabled', False))
-            and layer_num >= 2
-            and position
-            and avg_price > 0
-            and entry_price > 0
-        ):
-            pos_contracts = self._safe_float(position.get('contracts', 0.0), 0.0)
-            if pos_contracts > 0:
-                gap_ratio_to_avg = abs(entry_price - avg_price) / avg_price
-                k_base = self._safe_float(getattr(self, 'dynamic_target_rebound_base', 0.44), 0.44)
-                k_min = self._safe_float(getattr(self, 'dynamic_target_rebound_min', 0.36), 0.36)
-                # 层数越深或偏离均价越远，越收紧目标反弹比例 k，把补仓后新均价拉得更近以便弱反弹解套
-                depth_step = max(layer_num - 2, 0) * 0.025
-                gap_step = 0.03 if gap_ratio_to_avg >= 0.018 else (0.015 if gap_ratio_to_avg >= 0.012 else 0.0)
-                target_k = max(k_min, min(k_base - depth_step - gap_step, 0.55))
-                target_contracts = pos_contracts * ((1.0 - target_k) / target_k)
-                target_margin = (target_contracts * entry_price) / max(self._safe_float(self.leverage, 1.0), 1.0)
-                min_scale = self._safe_float(getattr(self, 'dynamic_sizing_min_scale', 0.85), 0.85)
-                max_scale = self._safe_float(getattr(self, 'dynamic_sizing_max_scale', 1.50), 1.50)
-                desired_margin = min(max(target_margin, base_desired_margin * min_scale), base_desired_margin * max_scale)
-                dynamic_sizing_note = f"目标反弹{target_k*100:.0f}%动态反推({desired_margin/base_desired_margin:.2f}x基准)"
+        desired_margin, dynamic_sizing_note = self._compute_desired_add_layer_margin(
+            phase_cfg=phase_cfg,
+            layer_num=layer_num,
+            phase_layer_index=phase_layer_index,
+            base_equity=base_equity,
+            position=position,
+            avg_price=avg_price,
+            entry_price=entry_price,
+        )
         layer_margin = self._calculate_order_margin(
             desired_margin,
             balance_snapshot,
@@ -3147,6 +3286,8 @@ class MartinBot:
             'avg_price': avg_price,
             'current_price': current_price,
             'layer_margin': layer_margin,
+            'base_equity': base_equity,
+            'balance_snapshot': balance_snapshot,
             'sr': sr,
             'position': position,
             'side': side,
@@ -3154,6 +3295,46 @@ class MartinBot:
             'spacing_ratio': spacing_ratio,
             'spacing_anchor_price': spacing_anchor_price,
         }
+
+    def _compute_desired_add_layer_margin(
+        self,
+        phase_cfg: Dict[str, Any],
+        layer_num: int,
+        phase_layer_index: int,
+        base_equity: float,
+        position: Optional[Dict[str, Any]],
+        avg_price: float,
+        entry_price: float,
+    ) -> Tuple[float, str]:
+        layer_multipliers = phase_cfg['layer_multipliers']
+        base_desired_margin = (
+            base_equity * phase_cfg['first_order_ratio'] * layer_multipliers[phase_layer_index]
+        )
+        desired_margin = base_desired_margin
+        dynamic_sizing_note = ""
+        if (
+            bool(getattr(self, 'dynamic_target_avg_sizing_enabled', False))
+            and layer_num >= 2
+            and position
+            and avg_price > 0
+            and entry_price > 0
+        ):
+            pos_contracts = self._safe_float(position.get('contracts', 0.0), 0.0)
+            if pos_contracts > 0:
+                gap_ratio_to_avg = abs(entry_price - avg_price) / avg_price
+                k_base = self._safe_float(getattr(self, 'dynamic_target_rebound_base', 0.44), 0.44)
+                k_min = self._safe_float(getattr(self, 'dynamic_target_rebound_min', 0.36), 0.36)
+                # 层数越深或偏离均价越远，越收紧目标反弹比例 k，把补仓后新均价拉得更近以便弱反弹解套
+                depth_step = max(layer_num - 2, 0) * 0.025
+                gap_step = min(max((gap_ratio_to_avg - 0.008) / 0.012, 0.0), 1.0) * 0.03
+                target_k = max(k_min, min(k_base - depth_step - gap_step, 0.55))
+                target_contracts = pos_contracts * ((1.0 - target_k) / target_k)
+                target_margin = (target_contracts * entry_price) / max(self._safe_float(self.leverage, 1.0), 1.0)
+                min_scale = self._safe_float(getattr(self, 'dynamic_sizing_min_scale', 0.85), 0.85)
+                max_scale = self._safe_float(getattr(self, 'dynamic_sizing_max_scale', 1.50), 1.50)
+                desired_margin = min(max(target_margin, base_desired_margin * min_scale), base_desired_margin * max_scale)
+                dynamic_sizing_note = f"目标反弹{target_k*100:.0f}%动态反推({desired_margin/base_desired_margin:.2f}x基准)"
+        return desired_margin, dynamic_sizing_note
 
     def _log_add_order_plan(self, plan: Dict[str, Any]) -> None:
         layer_num = int(plan['layer_num'])
@@ -3205,16 +3386,38 @@ class MartinBot:
         if existing_price > 0 and existing_price != plan.get('execute_price'):
             return plan
 
-        if self._amount_delta_ratio(existing_amount, plan.get('amount', 0.0)) > self.entry_amount_refresh_tolerance:
+        if not self._is_amount_within_refresh_tolerance(existing_amount, plan.get('amount', 0.0)):
             return plan
 
         stabilized_plan = dict(plan)
         stabilized_plan['amount'] = existing_amount
         stabilized_plan['sticky_amount_reason'] = (
-            f"沿用现有挂单数量 {existing_amount}，新候选数量 {plan['amount']} 偏差未超过 "
-            f"{self.entry_amount_refresh_tolerance*100:.2f}%"
+            f"沿用现有挂单数量 {existing_amount}，新候选数量 {plan['amount']} 偏差未超过容差阈值"
         )
         return stabilized_plan
+
+    def _amount_step_tolerance(self) -> float:
+        if not bool(getattr(self, 'dynamic_target_avg_sizing_enabled', False)):
+            return 0.0
+        step = 0.0
+        try:
+            market = self._market() or {}
+            step = self._safe_float((market.get('precision') or {}).get('amount'), 0.0)
+            if step <= 0:
+                step = self._safe_float(((market.get('limits') or {}).get('amount') or {}).get('min'), 0.0)
+        except Exception:
+            step = 0.0
+        if step <= 0:
+            step = self._safe_float(getattr(self, 'amount_precision', 0.0001), 0.0001)
+        return max(step, 0.0) * 1.05
+
+    def _is_amount_within_refresh_tolerance(self, existing_amount: float, candidate_amount: float) -> bool:
+        if self._amount_delta_ratio(existing_amount, candidate_amount) <= self.entry_amount_refresh_tolerance:
+            return True
+        step_tol = self._amount_step_tolerance()
+        return step_tol > 0 and abs(
+            self._safe_float(existing_amount, 0.0) - self._safe_float(candidate_amount, 0.0)
+        ) <= step_tol
 
     def _submit_add_order_plan(self, plan: Dict[str, Any]) -> bool:
         layer_num = int(plan['layer_num'])
@@ -3353,7 +3556,7 @@ class MartinBot:
         if str(order.get('side', '')).lower() != str(plan['order_side']).lower():
             return False
         existing_amount = self._normalize_amount(self._safe_float(order.get('amount', 0.0), 0.0))
-        if self._amount_delta_ratio(existing_amount, plan['amount']) > self.entry_amount_refresh_tolerance:
+        if not self._is_amount_within_refresh_tolerance(existing_amount, plan['amount']):
             return False
 
         existing_price = self._price_to_precision(self._safe_float(order.get('price', 0.0), 0.0))
@@ -3501,7 +3704,7 @@ class MartinBot:
             return plan
 
         existing_amount = self._normalize_amount(self._safe_float(existing_order.get('amount', 0.0), 0.0))
-        if self._amount_delta_ratio(existing_amount, plan.get('amount', 0.0)) <= self.entry_amount_refresh_tolerance:
+        if self._is_amount_within_refresh_tolerance(existing_amount, plan.get('amount', 0.0)):
             return plan
 
         existing_price = self._price_to_precision(self._safe_float(existing_order.get('price', 0.0), 0.0))
@@ -3528,11 +3731,47 @@ class MartinBot:
         stabilized_plan = dict(plan)
         stabilized_plan['entry_price'] = existing_price
         stabilized_plan['execute_price'] = existing_price
+        rebuild_layer_margin = self._safe_float(plan.get('layer_margin', 0.0), 0.0)
+        if (
+            bool(getattr(self, 'dynamic_target_avg_sizing_enabled', False))
+            and plan.get('phase')
+            and int(plan.get('layer_num', 0) or 0) >= 2
+            and plan.get('phase_layer_index') is not None
+            and self._safe_float(plan.get('base_equity', 0.0), 0.0) > 0
+            and plan.get('position')
+        ):
+            phase_cfg = self._phase_config(str(plan['phase']))
+            recalc_desired, _ = self._compute_desired_add_layer_margin(
+                phase_cfg=phase_cfg,
+                layer_num=int(plan['layer_num']),
+                phase_layer_index=int(plan['phase_layer_index']),
+                base_equity=self._safe_float(plan['base_equity'], 0.0),
+                position=plan.get('position'),
+                avg_price=avg_price,
+                entry_price=existing_price,
+            )
+            bal_snap = plan.get('balance_snapshot')
+            if isinstance(bal_snap, dict):
+                rebuild_layer_margin = self._calculate_order_margin(
+                    recalc_desired,
+                    bal_snap,
+                    f"第{int(plan['layer_num'])}层[旧价重算]",
+                )
+            else:
+                rebuild_layer_margin = recalc_desired
         adjusted_amount = self._normalize_amount(
-            (self._safe_float(plan.get('layer_margin', 0.0), 0.0) * self.leverage) / existing_price
+            (rebuild_layer_margin * self.leverage) / existing_price
         )
         if adjusted_amount <= 0:
             return plan
+        stabilized_plan['layer_margin'] = rebuild_layer_margin
+        if self._is_amount_within_refresh_tolerance(existing_amount, adjusted_amount):
+            stabilized_plan['amount'] = existing_amount
+            stabilized_plan['sticky_existing_price'] = True
+            stabilized_plan['sticky_reason'] = (
+                f"沿用现有挂单价 {existing_price:.2f}，按旧价重算数量 {adjusted_amount} 与现有 {existing_amount} 在容差内"
+            )
+            return stabilized_plan
         stabilized_plan['amount'] = adjusted_amount
         stabilized_plan['sticky_existing_price_for_rebuild'] = True
         stabilized_plan['sticky_rebuild_reason'] = (
@@ -3554,15 +3793,7 @@ class MartinBot:
             return f"方向不一致({existing_side} -> {plan['order_side']})"
 
         existing_amount = self._normalize_amount(self._safe_float(order.get('amount', 0.0), 0.0))
-        amt_step_tol = (
-            self._safe_float(getattr(self, 'amount_precision', 0.0001), 0.0001) * 1.05
-            if bool(getattr(self, 'dynamic_target_avg_sizing_enabled', False))
-            else 0.0
-        )
-        if (
-            self._amount_delta_ratio(existing_amount, plan['amount']) > self.entry_amount_refresh_tolerance
-            and abs(existing_amount - self._safe_float(plan['amount'], 0.0)) > amt_step_tol
-        ):
+        if not self._is_amount_within_refresh_tolerance(existing_amount, plan['amount']):
             return f"数量不一致({existing_amount} -> {plan['amount']})"
 
         existing_price = self._price_to_precision(self._safe_float(order.get('price', 0.0), 0.0))
@@ -3977,6 +4208,14 @@ class MartinBot:
 
         self.sync_state_with_exchange()
 
+    def _round_trip_fee_rate(self) -> float:
+        taker_fee = max(self._safe_float(getattr(self, 'fee_rate', 0.0005), 0.0005), 0.0)
+        cfg = getattr(self, 'config', None)
+        if isinstance(cfg, dict) and cfg.get('maker_fee_rate') is not None:
+            maker_fee = max(self._safe_float(cfg.get('maker_fee_rate'), taker_fee), 0.0)
+            return maker_fee + taker_fee
+        return 2.0 * taker_fee
+
     def _dynamic_tp_values(
         self,
         adx: float = 0.0,
@@ -3988,8 +4227,7 @@ class MartinBot:
     ) -> Tuple[float, float]:
         """Return market-dynamic trailing values, tightened by confirmed layer."""
         effective_layer = max(int(layer if layer is not None else self.state.layer), 1)
-        fee_rate = max(self._safe_float(getattr(self, 'fee_rate', 0.0005), 0.0005), 0.0)
-        fee_floor = 2.0 * fee_rate * max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
+        fee_floor = self._round_trip_fee_rate() * max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
         is_phase2 = str(phase or '').upper() == 'PHASE2'
         if is_phase2:
             activation_floor = max(
@@ -4072,14 +4310,19 @@ class MartinBot:
         if (is_phase2 and (counter_trend or effective_layer >= 3)) or (
             effective_layer >= 2 and counter_trend
         ):
-            trail_ratio = min(trail_ratio, 0.16)
+            if bool(getattr(self, 'multi_layer_trailing_stop_enabled', False)):
+                ml_ratio = self._safe_float(
+                    getattr(self, 'multi_layer_trailing_drawdown_ratio', 0.28), 0.28
+                )
+                trail_ratio = max(trail_ratio, ml_ratio)
+            else:
+                trail_ratio = min(trail_ratio, 0.16)
         return activate_pct, trail_ratio
 
     def _trailing_activation_floor(self) -> float:
         """成本感知的激活地板：手续费+缓冲，且不低于配置下限与保护单门槛。"""
         leverage = max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
-        fee_rate = max(self._safe_float(getattr(self, 'fee_rate', 0.0005), 0.0005), 0.0)
-        fee_floor = 2.0 * fee_rate * leverage
+        fee_floor = self._round_trip_fee_rate() * leverage
         return max(
             self._safe_float(getattr(self, 'trailing_activation_min_pct', 0.005), 0.005),
             self._safe_float(getattr(self, 'protective_stop_min_profit_pct', 0.005), 0.005),
@@ -4263,7 +4506,9 @@ class MartinBot:
         ema_slow = self._safe_float(row.get('ema_slow'), 0.0)
         rsi = self._safe_float(row.get('rsi'), 50.0)
         volatility_pct = atr / current_price if current_price > 0 else 0.02
-        effective_side = (position_side or self.state.position_side or '').lower()
+        effective_side = (
+            position_side if position_side is not None else (self.state.position_side or '')
+        ).lower()
         effective_layer = max(int(layer if layer is not None else self.state.layer), 1)
         is_counter_trend = bool(
             ema_fast > 0
@@ -4373,9 +4618,29 @@ class MartinBot:
             'structure_tp': structure_tp_info,
         }
 
+    def _live_mark_price_from_ws(self, position: Optional[Dict[str, Any]] = None) -> float:
+        ex = getattr(self, 'exchange', None)
+        ws = getattr(ex, 'ws', None)
+        inst_id = getattr(ex, 'inst_id', None)
+        if ws is not None and inst_id:
+            try:
+                if ws.is_fresh("public"):
+                    ticker = ws.get_ticker(inst_id)
+                    mark_px = self._safe_float((ticker or {}).get('markPx', 0))
+                    if mark_px > 0:
+                        return mark_px
+            except Exception:
+                pass
+        if position is not None:
+            mark_price = self._safe_float(position.get('markPrice', 0))
+            if mark_price > 0:
+                return mark_price
+        return 0.0
+
     def _live_price_from_ws(self, position: Optional[Dict[str, Any]] = None, allow_rest: bool = False) -> float:
-        ws = getattr(self.exchange, 'ws', None)
-        inst_id = getattr(self.exchange, 'inst_id', None)
+        ex = getattr(self, 'exchange', None)
+        ws = getattr(ex, 'ws', None)
+        inst_id = getattr(ex, 'inst_id', None)
         if ws is not None and inst_id:
             try:
                 if ws.is_fresh("public"):
@@ -4765,6 +5030,7 @@ class MartinBot:
             self._maybe_record_break_memory()
             self._record_cycle_end()
 
+        self._structure_tp_last_active = False
         if self._reset_state() is False:
             self._write_live_snapshot(force=True, include_market=True)
             return False
@@ -4942,7 +5208,13 @@ class MartinBot:
                     'fee': self._safe_float(fee.get('cost', 0)),
                     'fee_currency': fee.get('currency'),
                     'symbol': trade.get('symbol'),
-                    'reduce_only': bool(info.get('reduceOnly', False)),
+                    'reduce_only': bool(
+                        trade.get('reduceOnly')
+                        or info.get('reduceOnly')
+                        or info.get('is_reduce_only')
+                        or info.get('is_close')
+                        or abs(self._safe_float(info.get('close_size'), 0.0)) > 0
+                    ),
                 }
             )
         return trades
@@ -4981,7 +5253,13 @@ class MartinBot:
         latest = indicators_frame.iloc[-1]
         trend, signal = self._infer_signal(latest)
         support_resistance = self._quiet_call(self.find_support_resistance)
-        context = self._build_risk_context(position_side=self.state.position_side, layer=self.state.layer)
+        effective_snapshot_side = (
+            self.state.position_side
+            if self.state.bot_state == 'IN_STRATEGY'
+            and self._safe_float(getattr(self.state, 'last_known_contracts', 0.0), 0.0) > 0
+            else ''
+        )
+        context = self._build_risk_context(position_side=effective_snapshot_side, layer=self.state.layer)
         fallback_activate_pct, fallback_trail_ratio = self._fallback_trailing_values_for_layer(self.state.layer)
         activate_pct = context['activate_pct'] if context else fallback_activate_pct
         trail_ratio = context['trail_ratio'] if context else fallback_trail_ratio
@@ -5386,14 +5664,29 @@ class MartinBot:
                         )
                 raise
 
-    def _has_pending_entry_order(self, side: str) -> bool:
-        open_orders = self.fetch_open_orders()
-        if open_orders is None:
+    def _has_pending_entry_order(
+        self,
+        side: str,
+        open_orders: Optional[List[Dict[str, Any]]] = None,
+    ) -> bool:
+        rows = open_orders if open_orders is not None else self.fetch_open_orders()
+        if rows is None:
             return True
-        for order in open_orders:
+        target_side = side.lower()
+        for order in rows:
             if order.get('reduceOnly', False):
                 continue
-            if str(order.get('side', '')).lower() == side.lower():
+            if str(order.get('side', '')).lower() == target_side:
+                return True
+        state_obj = getattr(self, 'state', None)
+        if state_obj is not None and str(getattr(state_obj, 'bot_state', 'IDLE') or 'IDLE') == 'IDLE':
+            pending_id = str(
+                getattr(state_obj, 'pending_entry_order_id', '')
+                or getattr(state_obj, 'pending_entry_client_oid', '')
+                or getattr(state_obj, 'unresolved_fill_order_id', '')
+                or ''
+            ).strip()
+            if pending_id:
                 return True
         return False
 
@@ -5649,8 +5942,8 @@ class MartinBot:
                     print(f"⚠️ 取消挂单失败: {e}")
                 return False
 
-    def close_position(self, position):
-        """限价平仓，防止插针滑点。做空用ask+滑点买入平仓，做多用bid-滑点卖出平仓。"""
+    def close_position(self, position, prefer_maker: bool = False):
+        """限价平仓，防止插针滑点。非紧急出场支持一档 Post-Only Maker 优先挂单，超时回退 Taker 限价+市价补单。"""
         with self.action_lock:
             try:
                 contracts = self._safe_float(position.get('contracts', 0))
@@ -5676,11 +5969,63 @@ class MartinBot:
                     print("✅ 市价平仓完成（回退）")
                     return response
 
+                ticker = self.exchange.fetch_ticker(self.symbol) or {}
+                if prefer_maker and bool(getattr(self, 'exit_maker_first_enabled', True)):
+                    bid_px = self._safe_float(ticker.get('bid', 0), 0.0)
+                    ask_px = self._safe_float(ticker.get('ask', 0), 0.0)
+                    step = self._price_step()
+                    tick_gap = step if step > 0 else max(current_price * 0.0001, 0.1)
+                    if close_side == 'buy':
+                        maker_price = bid_px if bid_px > 0 else current_price
+                        if ask_px > 0 and maker_price >= ask_px:
+                            maker_price = max(ask_px - tick_gap, tick_gap)
+                    else:
+                        maker_price = ask_px if ask_px > 0 else current_price
+                        if bid_px > 0 and maker_price <= bid_px:
+                            maker_price = bid_px + tick_gap
+                    maker_price = self._price_to_precision(maker_price)
+                    maker_wait = min(
+                        max(self._safe_float(getattr(self, 'exit_maker_wait_seconds', 3.5), 3.5), 0.2),
+                        10.0,
+                    )
+                    if maker_price > 0:
+                        try:
+                            print(
+                                f"\n--- Maker优先平仓 {contracts} | 当前价={current_price:.2f} "
+                                f"| PostOnly限价={maker_price:.2f} (等待{maker_wait:.1f}s) ---"
+                            )
+                            maker_resp = self._create_order_idempotent(
+                                'limit',
+                                close_side,
+                                contracts,
+                                maker_price,
+                                {'reduceOnly': True, 'postOnly': True},
+                            )
+                            maker_oid = maker_resp.get('id') if maker_resp else None
+                            if maker_oid:
+                                maker_ok, maker_rem = self._resolve_limit_close_remainder(
+                                    maker_oid,
+                                    contracts,
+                                    timeout_sec=maker_wait,
+                                )
+                                if not maker_ok:
+                                    print("🛑 Maker 平仓单终态不明确，不盲目追加平仓单")
+                                    return maker_resp
+                                if maker_rem <= 0:
+                                    self._last_exit_fill_price = maker_price
+                                    self._last_exit_fill_ts = time.time()
+                                    print("✅ Maker 优先平仓已全部成交，省去 Taker 手续费")
+                                    return maker_resp
+                                contracts = maker_rem
+                                ticker = self.exchange.fetch_ticker(self.symbol) or ticker
+                                print(f"ℹ️ Maker 平仓未完全成交，剩余 {contracts} 回退 Taker 限价平仓")
+                        except Exception as maker_exc:
+                            print(f"ℹ️ Maker Post-Only 挂单未接受({maker_exc})，直接回退 Taker 限价平仓")
+
                 # 滑点保护：做空买入平仓用 ask 方向偏移，做多卖出平仓用 bid 方向偏移
                 slippage_pct = self._safe_float(
                     self.config.get('close_slippage_pct', 0.001), 0.001
                 )
-                ticker = self.exchange.fetch_ticker(self.symbol)
                 if close_side == 'buy':
                     # 做空平仓：用 ask 价格 + 滑点，确保能成交
                     base_price = self._safe_float(ticker.get('ask', current_price), current_price)
@@ -5727,6 +6072,8 @@ class MartinBot:
                         print(f"✅ 市价补单完成: {supplement}")
                 else:
                     print("✅ 限价平仓已完成，无需市价补单")
+                self._last_exit_fill_price = self._safe_float(base_price, current_price)
+                self._last_exit_fill_ts = time.time()
                 return response
             except Exception as e:
                 print(f"❌ 平仓失败: {e}")
@@ -5823,7 +6170,12 @@ class MartinBot:
             time.sleep(0.2)
         return False
 
-    def _execute_exit_pipeline(self, reason: str, position: Optional[Dict[str, Any]] = None) -> bool:
+    def _execute_exit_pipeline(
+        self,
+        reason: str,
+        position: Optional[Dict[str, Any]] = None,
+        prefer_maker: Optional[bool] = None,
+    ) -> bool:
         if self._exit_in_progress.is_set():
             return False
 
@@ -5833,6 +6185,13 @@ class MartinBot:
 
             self._exit_in_progress.set()
             try:
+                pending_maker = bool(getattr(self, '_pending_exit_prefer_maker', False))
+                self._pending_exit_prefer_maker = False
+                use_maker_first = (
+                    bool(prefer_maker)
+                    if prefer_maker is not None
+                    else (pending_maker or ('超时保本撤退' in str(reason or '')))
+                )
                 print(f"🎯 {reason}")
                 self._clear_protective_stop(remote=True, force_all=True)
                 self._clear_wick_prearm(remote=True, force_all=True)
@@ -5881,7 +6240,13 @@ class MartinBot:
                 if not live_position:
                     return self._finalize_full_exit(reason="未检测到持仓")
 
-                close_response = self.close_position(live_position)
+                if use_maker_first:
+                    try:
+                        close_response = self.close_position(live_position, prefer_maker=True)
+                    except TypeError:
+                        close_response = self.close_position(live_position)
+                else:
+                    close_response = self.close_position(live_position)
                 closed = self._wait_for_position_close(self._safe_float(live_position.get('contracts', 0.0), 0.0))
                 if closed:
                     closed = self._finalize_full_exit(reason="平仓完成后")
@@ -6217,12 +6582,26 @@ class MartinBot:
                 if not simulate:
                     self._sr_gate_watch = None
             else:
-                # 价格完全回到结构位另一侧之外：本轮关注作废
+                # 价格完全回到结构位另一侧之外，或盘中假刺穿上方阻力/下方支撑后重回趋势侧（未收盘站稳）：解除关注
                 obsolete = price >= level + zone if is_short else price <= level - zone
-                if obsolete:
+                role_flipped = False
+                if not obsolete and ((is_short and price < level) or (not is_short and price > level)):
+                    opp_levels = (
+                        sr.get('key_resistance' if is_short else 'key_support')
+                        or sr.get('resistance' if is_short else 'support')
+                        or []
+                    )
+                    tol = max(abs(level) * 1e-5, 0.5)
+                    in_opp = any(abs(self._safe_float(x, 0.0) - level) <= tol for x in opp_levels)
+                    if in_opp and self._sr_closed_candles_on_trend_side(level, side, bars=2):
+                        role_flipped = True
+                if obsolete or role_flipped:
                     if not simulate:
                         self._sr_gate_watch = None
-                        print(f"↩️ SR闸门: 价格离开{level_name} {level:.2f} 区域，解除关注")
+                        if role_flipped:
+                            print(f"↩️ SR闸门: 关注位 {level:.2f} 已回落为对侧结构(未收盘站稳)，解除误锁")
+                        else:
+                            print(f"↩️ SR闸门: 价格离开{level_name} {level:.2f} 区域，解除关注")
                     watch = None
 
         if not watch:
@@ -6238,6 +6617,19 @@ class MartinBot:
                     if 'key_resistance' in sr
                     else sr.get('resistance')
                 ) or []
+            vp_raw = sr.get('vp_levels') or []
+            if vp_raw:
+                filtered_levels: List[float] = []
+                for cand in levels:
+                    c_val = self._safe_float(cand, 0.0)
+                    if c_val <= 0:
+                        continue
+                    c_tol = max(abs(c_val) * 1e-5, 0.5)
+                    is_vp_cand = any(abs(self._safe_float(vp, 0.0) - c_val) <= c_tol for vp in vp_raw)
+                    if is_vp_cand and self._sr_closed_candles_on_trend_side(c_val, side, bars=2):
+                        continue
+                    filtered_levels.append(c_val)
+                levels = filtered_levels
             level = self._safe_float(levels[0], 0.0) if levels else 0.0
             if level <= 0:
                 return _allow(f'无可用{level_name}(fail-open)')
@@ -6279,6 +6671,24 @@ class MartinBot:
             f"等 {timeframe_label} 收盘{'<' if is_short else '>'} {breakout_price:.2f} 破位确认"
             f'（当前关注{level_name} {level:.2f}）',
         )
+
+    def _sr_closed_candles_on_trend_side(self, level: float, side: str, bars: int = 2) -> bool:
+        if level <= 0 or side not in ('short', 'long'):
+            return False
+        try:
+            tf = str(getattr(self, 'sr_timeframe', '1h') or '1h')
+            df = self.fetch_ohlcv_df(timeframe=tf, limit=max(bars + 5, 10))
+            if df is None or len(df) < 2:
+                return False
+            closed = df.iloc[:-1].tail(max(bars, 1))
+            if closed.empty:
+                return False
+            closes = closed['close'].astype(float)
+            if side == 'short':
+                return bool((closes < level).all())
+            return bool((closes > level).all())
+        except Exception:
+            return False
 
     def _v_reversal_gate_check(
         self,
@@ -6762,7 +7172,7 @@ class MartinBot:
             if not sr:
                 return
             atr = self._safe_float(sr.get('atr'), 0.0)
-            price = self._safe_float(sr.get('current_price'), 0.0)
+            price = self._resolve_fresh_exit_price(sr)
             if atr <= 0 or price <= 0:
                 return
             zone = atr * self._safe_float(
@@ -6945,6 +7355,39 @@ class MartinBot:
         except Exception as exc:
             print(f"⚠️ 读取入场闸门状态失败（忽略，冷却期从零开始）: {exc}")
 
+    def _resolve_fresh_exit_price(self, sr: Optional[Dict[str, Any]] = None) -> float:
+        recent_fill = self._safe_float(getattr(self, '_last_exit_fill_price', 0.0), 0.0)
+        recent_ts = self._safe_float(getattr(self, '_last_exit_fill_ts', 0.0), 0.0)
+        if recent_fill > 0 and recent_ts > 0 and (time.time() - recent_ts) <= 60.0:
+            return recent_fill
+        ws_fn = getattr(self, '_live_price_from_ws', None)
+        if callable(ws_fn):
+            ws_px = self._safe_float(ws_fn(None, allow_rest=False), 0.0)
+            if ws_px > 0:
+                return ws_px
+        if '_structure_tp_sr' not in getattr(self, '__dict__', {}):
+            ex = getattr(self, 'exchange', None)
+            if ex is not None and callable(getattr(ex, 'fetch_ticker', None)):
+                try:
+                    ticker = ex.fetch_ticker(self.symbol) or {}
+                    t_px = self._safe_float(ticker.get('last'), 0.0)
+                    if t_px > 0:
+                        return t_px
+                except Exception:
+                    pass
+        sr_px = self._safe_float((sr or {}).get('current_price'), 0.0)
+        if sr_px > 0:
+            return sr_px
+        if getattr(self, 'exchange', None) is not None and callable(getattr(self.exchange, 'fetch_ticker', None)):
+            try:
+                ticker = self.exchange.fetch_ticker(self.symbol) or {}
+                t_px = self._safe_float(ticker.get('last'), 0.0)
+                if t_px > 0:
+                    return t_px
+            except Exception:
+                pass
+        return self._safe_float(getattr(self.state, 'last_fill_price', 0.0), 0.0)
+
     def _record_cycle_end(self) -> None:
         """记录一轮结束的时间、方向与离场价，供同方向重入冷却与波段空间重置使用。"""
         side = str(getattr(self.state, 'position_side', '') or '').lower()
@@ -6952,21 +7395,12 @@ class MartinBot:
             return
         self._last_cycle_end_ts = time.time()
         self._last_cycle_side = side
-        exit_price = 0.0
+        sr_now: Dict[str, Any] = {}
         try:
             sr_now = self._structure_tp_sr() or {}
-            exit_price = self._safe_float(sr_now.get('current_price'), 0.0)
         except Exception:
-            exit_price = 0.0
-        if exit_price <= 0:
-            try:
-                ticker = self.exchange.fetch_ticker(self.symbol) if getattr(self, 'exchange', None) else {}
-                exit_price = self._safe_float((ticker or {}).get('last'), 0.0)
-            except Exception:
-                exit_price = 0.0
-        if exit_price <= 0:
-            exit_price = self._safe_float(getattr(self.state, 'last_fill_price', 0.0), 0.0)
-        self._last_cycle_exit_price = exit_price
+            sr_now = {}
+        self._last_cycle_exit_price = self._resolve_fresh_exit_price(sr_now)
         self._persist_entry_gate_state()
 
     def _wave_reset_gate_check(
@@ -7510,6 +7944,18 @@ class MartinBot:
         funding_extreme = self._safe_float(getattr(self, 'funding_rate_extreme_block', 0.0004), 0.0004)
         ob_long_min = self._safe_float(getattr(self, 'orderbook_long_min_bid_ask_ratio', 0.38), 0.38)
         ob_short_max = self._safe_float(getattr(self, 'orderbook_short_max_bid_ask_ratio', 2.60), 2.60)
+        ob_wall_cooldown = max(
+            self._safe_float(getattr(self, 'orderbook_wall_cooldown_sec', 180.0), 180.0),
+            0.0,
+        )
+        ob_clear_polls = max(
+            1, int(self._safe_float(getattr(self, 'orderbook_wall_clear_confirm_polls', 2), 2))
+        )
+        wall_mem_map = getattr(self, '_orderbook_wall_memory', None)
+        if not isinstance(wall_mem_map, dict):
+            wall_mem_map = {}
+            self._orderbook_wall_memory = wall_mem_map
+        now_ts = time.time()
 
         if side == 'long':
             if taker_lsr > 0 and taker_lsr < long_min_lsr:
@@ -7532,12 +7978,36 @@ class MartinBot:
                     f'当前资金费率 {funding_rate*100:.4f}% >= {funding_extreme*100:.4f}%（多头极度拥挤），拒绝高位追多'
                 )
                 return info
-            if bool(getattr(self, 'orderbook_gate_enabled', True)) and bid_ask_ratio > 0 and bid_ask_ratio < ob_long_min:
-                info['blocked'] = True
-                info['reason'] = (
-                    f'盘口前20档买/卖墙比={bid_ask_ratio:.2f} < {ob_long_min:.2f}（上方卖单压盘墙过厚），暂缓开多'
-                )
-                return info
+            if bool(getattr(self, 'orderbook_gate_enabled', True)) and bid_ask_ratio > 0:
+                if bid_ask_ratio < ob_long_min:
+                    wall_mem_map['long'] = {
+                        'ts': now_ts,
+                        'ratio': bid_ask_ratio,
+                        'healthy_polls': 0,
+                    }
+                    info['blocked'] = True
+                    info['reason'] = (
+                        f'盘口前20档买/卖墙比={bid_ask_ratio:.2f} < {ob_long_min:.2f}（上方卖单压盘墙过厚），暂缓开多'
+                    )
+                    return info
+                if ob_wall_cooldown > 0 and 'long' in wall_mem_map:
+                    mem = wall_mem_map['long']
+                    elapsed = now_ts - self._safe_float(mem.get('ts'), 0.0)
+                    if 0.0 <= elapsed < ob_wall_cooldown:
+                        clear_threshold = min(ob_long_min / 0.70, 0.85)
+                        if bid_ask_ratio >= clear_threshold:
+                            mem['healthy_polls'] = int(mem.get('healthy_polls', 0)) + 1
+                        else:
+                            mem['healthy_polls'] = 0
+                        if mem['healthy_polls'] < ob_clear_polls:
+                            info['blocked'] = True
+                            info['reason'] = (
+                                f"盘口压盘墙记忆冷却中(前值={self._safe_float(mem.get('ratio'), 0.0):.2f}, "
+                                f"当前={bid_ask_ratio:.2f}, 已过{int(elapsed)}s/{int(ob_wall_cooldown)}s, "
+                                f"恢复确认={mem['healthy_polls']}/{ob_clear_polls})，防瞬时撤单诱多"
+                            )
+                            return info
+                    wall_mem_map.pop('long', None)
         elif side == 'short':
             if taker_lsr > 0 and taker_lsr > short_max_lsr:
                 info['blocked'] = True
@@ -7559,12 +8029,36 @@ class MartinBot:
                     f'当前资金费率 {funding_rate*100:.4f}% <= -{funding_extreme*100:.4f}%（空头极度拥挤防逼空），拒绝地板追空'
                 )
                 return info
-            if bool(getattr(self, 'orderbook_gate_enabled', True)) and bid_ask_ratio > 0 and bid_ask_ratio > ob_short_max:
-                info['blocked'] = True
-                info['reason'] = (
-                    f'盘口前20档买/卖墙比={bid_ask_ratio:.2f} > {ob_short_max:.2f}（下方买单托盘墙过厚），暂缓开空'
-                )
-                return info
+            if bool(getattr(self, 'orderbook_gate_enabled', True)) and bid_ask_ratio > 0:
+                if bid_ask_ratio > ob_short_max:
+                    wall_mem_map['short'] = {
+                        'ts': now_ts,
+                        'ratio': bid_ask_ratio,
+                        'healthy_polls': 0,
+                    }
+                    info['blocked'] = True
+                    info['reason'] = (
+                        f'盘口前20档买/卖墙比={bid_ask_ratio:.2f} > {ob_short_max:.2f}（下方买单托盘墙过厚），暂缓开空'
+                    )
+                    return info
+                if ob_wall_cooldown > 0 and 'short' in wall_mem_map:
+                    mem = wall_mem_map['short']
+                    elapsed = now_ts - self._safe_float(mem.get('ts'), 0.0)
+                    if 0.0 <= elapsed < ob_wall_cooldown:
+                        clear_threshold = max(ob_short_max * 0.70, 1.25)
+                        if bid_ask_ratio <= clear_threshold:
+                            mem['healthy_polls'] = int(mem.get('healthy_polls', 0)) + 1
+                        else:
+                            mem['healthy_polls'] = 0
+                        if mem['healthy_polls'] < ob_clear_polls:
+                            info['blocked'] = True
+                            info['reason'] = (
+                                f"盘口托盘墙记忆冷却中(前值={self._safe_float(mem.get('ratio'), 0.0):.2f}, "
+                                f"当前={bid_ask_ratio:.2f}, 已过{int(elapsed)}s/{int(ob_wall_cooldown)}s, "
+                                f"恢复确认={mem['healthy_polls']}/{ob_clear_polls})，防瞬时闪断空在吸收底"
+                            )
+                            return info
+                    wall_mem_map.pop('short', None)
 
         return _allow(
             f'衍生品流向健康(LSR={taker_lsr:.2f}, OI变化={oi_change_pct*100:+.2f}%, 费率={funding_rate*100:.4f}%, 盘口比={bid_ask_ratio:.2f})'
@@ -7621,6 +8115,7 @@ class MartinBot:
             f"🎯 首仓超时保本撤退触发: 第1层已持仓 {held_min:.0f} 分钟(≥{stale_min:.0f}m)未激活常规止盈且动能转弱，"
             f"当前收益 {current_profit_pct*100:.2f}% >= 保本线 {min_profit*100:.2f}%，执行微利撤退"
         )
+        self._pending_exit_prefer_maker = True
         return True
 
     def _build_first_entry_plan(
@@ -8300,11 +8795,22 @@ class MartinBot:
         reg_act_min = self._safe_float(getattr(self, 'trailing_activation_min_pct', 0.0), 0.0)
         if cfg_lock_floor > 0 and reg_act_min > 0 and best_profit_pct < reg_act_min:
             cfg_lock_floor = min(cfg_lock_floor, max(fee_lock_floor, best_profit_pct - min_early_buffer))
-        lock_floor = max(fee_lock_floor, cfg_lock_floor)
-        if min_abs_dd > 0 and best_profit_pct > lock_floor:
-            max_drawdown = max(max_drawdown, min(min_abs_dd, best_profit_pct - lock_floor))
-        if cfg_lock_floor > 0 and best_profit_pct > cfg_lock_floor:
-            max_drawdown = min(max_drawdown, best_profit_pct - cfg_lock_floor)
+        if (
+            bool(getattr(self, 'multi_layer_trailing_stop_enabled', False))
+            and int(getattr(self.state, 'layer', 1) or 1) >= 2
+        ):
+            ml_lock = self._safe_float(getattr(self, 'multi_layer_breakeven_lock_pct', 0.0026), 0.0026)
+            ml_buf = self._safe_float(getattr(self, 'multi_layer_trailing_min_buffer_pct', 0.0024), 0.0024)
+            ml_floor = max(ml_lock, self._round_trip_fee_rate() * max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0) + 0.0002)
+            if best_profit_pct > ml_floor:
+                max_drawdown = max(max_drawdown, min(ml_buf, best_profit_pct - ml_floor))
+                max_drawdown = min(max_drawdown, best_profit_pct - ml_floor)
+        else:
+            lock_floor = max(fee_lock_floor, cfg_lock_floor)
+            if min_abs_dd > 0 and best_profit_pct > lock_floor:
+                max_drawdown = max(max_drawdown, min(min_abs_dd, best_profit_pct - lock_floor))
+            if cfg_lock_floor > 0 and best_profit_pct > cfg_lock_floor:
+                max_drawdown = min(max_drawdown, best_profit_pct - cfg_lock_floor)
 
         if best_profit_pct > 0 and drawdown >= max_drawdown:
             print(
@@ -8425,11 +8931,22 @@ class MartinBot:
                 reg_act_min = self._safe_float(getattr(self, 'trailing_activation_min_pct', 0.0), 0.0)
                 if cfg_lock_floor > 0 and reg_act_min > 0 and best_profit_pct < reg_act_min:
                     cfg_lock_floor = min(cfg_lock_floor, max(fee_lock_floor, best_profit_pct - min_early_buffer))
-                lock_floor = max(fee_lock_floor, cfg_lock_floor)
-                if min_abs_dd > 0 and best_profit_pct > lock_floor:
-                    max_drawdown = max(max_drawdown, min(min_abs_dd, best_profit_pct - lock_floor))
-                if cfg_lock_floor > 0 and best_profit_pct > cfg_lock_floor:
-                    max_drawdown = min(max_drawdown, best_profit_pct - cfg_lock_floor)
+                if (
+                    bool(getattr(self, 'multi_layer_trailing_stop_enabled', False))
+                    and int(getattr(self.state, 'layer', 1) or 1) >= 2
+                ):
+                    ml_lock = self._safe_float(getattr(self, 'multi_layer_breakeven_lock_pct', 0.0026), 0.0026)
+                    ml_buf = self._safe_float(getattr(self, 'multi_layer_trailing_min_buffer_pct', 0.0024), 0.0024)
+                    ml_floor = max(ml_lock, self._round_trip_fee_rate() * max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0) + 0.0002)
+                    if best_profit_pct > ml_floor:
+                        max_drawdown = max(max_drawdown, min(ml_buf, best_profit_pct - ml_floor))
+                        max_drawdown = min(max_drawdown, best_profit_pct - ml_floor)
+                else:
+                    lock_floor = max(fee_lock_floor, cfg_lock_floor)
+                    if min_abs_dd > 0 and best_profit_pct > lock_floor:
+                        max_drawdown = max(max_drawdown, min(min_abs_dd, best_profit_pct - lock_floor))
+                    if cfg_lock_floor > 0 and best_profit_pct > cfg_lock_floor:
+                        max_drawdown = min(max_drawdown, best_profit_pct - cfg_lock_floor)
                 if drawdown >= max_drawdown:
                     print(
                         f"🔴 回撤保护触发: 回撤 {drawdown*100:.2f}% "
@@ -8459,13 +8976,15 @@ class MartinBot:
     # =========================================================
     # 下单
     # =========================================================
-    def place_first_order(self, trade_side, current_price):
+    def place_first_order(self, trade_side, current_price, trend_context: Optional[Dict[str, Any]] = None):
         """
         首仓：
         long -> 最近支撑位
         short -> 最近阻力位
         """
         print(f"\n--- 部署 [{trade_side}] 首仓 ---")
+        self._last_exit_fill_price = 0.0
+        self._last_exit_fill_ts = 0.0
 
         if self._exit_in_progress.is_set():
             print("⚠️ 当前正在执行平仓流程，跳过首仓挂单")
@@ -8490,7 +9009,11 @@ class MartinBot:
             print(f"⚠️ 已有 {len(open_orders)} 个挂单，不重复挂首仓")
             return False
 
-        if self._has_pending_entry_order(order_side):
+        try:
+            has_pending = self._has_pending_entry_order(order_side, open_orders=open_orders)
+        except TypeError:
+            has_pending = self._has_pending_entry_order(order_side)
+        if has_pending:
             print(f"⚠️ 已存在同方向未成交挂单 [{order_side.upper()}]，跳过重复首仓")
             return False
 
@@ -8500,7 +9023,7 @@ class MartinBot:
             print("❌ 当前可新增保证金不足，跳过首仓")
             return False
 
-        trend_context = self.get_trend_context()
+        trend_context = trend_context if trend_context is not None else self.get_trend_context()
         sr = self.find_support_resistance()
         cooldown_result = self._reentry_cooldown_check(trade_side)
         if cooldown_result.get('blocked'):
@@ -8707,6 +9230,38 @@ class MartinBot:
                 return layer
 
         return self.max_layers
+
+    def _max_expected_contracts_for_layer(
+        self,
+        layer_count: int,
+        price: float,
+        balance: float,
+    ) -> float:
+        first_order_ratio = self._safe_float(getattr(self, 'first_order_ratio', 0.0), 0.0)
+        leverage = self._safe_float(getattr(self, 'leverage', 0.0), 0.0)
+        layer_multipliers = getattr(self, 'layer_multipliers', None) or []
+        if (
+            balance <= 0
+            or price <= 0
+            or layer_count <= 0
+            or first_order_ratio <= 0
+            or leverage <= 0
+            or not layer_multipliers
+        ):
+            return 0.0
+        base_margin = balance * first_order_ratio
+        dyn_scale = (
+            max(self._safe_float(getattr(self, 'dynamic_sizing_max_scale', 1.50), 1.50), 1.0)
+            if bool(getattr(self, 'dynamic_target_avg_sizing_enabled', False))
+            else 1.0
+        )
+        total_contracts = 0.0
+        capped_layers = min(int(layer_count), len(layer_multipliers))
+        for idx in range(capped_layers):
+            scale = dyn_scale if idx >= 1 else 1.0
+            layer_margin = base_margin * self._safe_float(layer_multipliers[idx], 0.0) * scale
+            total_contracts += (layer_margin * leverage) / price
+        return total_contracts * 1.15
 
     def _clear_pending_entry_tracking(
         self,
@@ -9187,8 +9742,17 @@ class MartinBot:
                 print(f"📌 使用 runtime 中的 layer={self.state.layer}")
                 reference_balance = self._safe_float(self.state.initial_balance, 0.0) or balance
                 estimated = self.estimate_current_layer(contracts, price, reference_balance)
+                max_for_runtime_layer = self._max_expected_contracts_for_layer(
+                    self.state.layer,
+                    price,
+                    reference_balance,
+                )
+                exceeds_runtime_layer_envelope = (
+                    max_for_runtime_layer <= 0 or contracts > max_for_runtime_layer
+                )
                 if (
                     estimated > self.state.layer
+                    and exceeds_runtime_layer_envelope
                     and not (
                         contracts_increased
                         and recovery_order_id
@@ -9531,9 +10095,15 @@ class MartinBot:
                         signal = trend_context['signal'] if trend_context else None
                         price = trend_context['price'] if trend_context else None
                         if signal == "SHORT":
-                            self.place_first_order('short', price)
+                            try:
+                                self.place_first_order('short', price, trend_context=trend_context)
+                            except TypeError:
+                                self.place_first_order('short', price)
                         elif signal == "LONG":
-                            self.place_first_order('long', price)
+                            try:
+                                self.place_first_order('long', price, trend_context=trend_context)
+                            except TypeError:
+                                self.place_first_order('long', price)
                         else:
                             print("等待信号...")
 

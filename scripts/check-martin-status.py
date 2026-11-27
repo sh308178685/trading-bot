@@ -14,8 +14,28 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from trading.runtime_config import load_runtime_config
+import trading.runtime_config as _runtime_config_mod
 from trading.exchanges import create_exchange_adapter
+
+load_runtime_config = _runtime_config_mod.load_runtime_config
+
+
+def _fallback_resolve_active_profile_config(config):
+    resolved = dict(config or {})
+    ap = str(resolved.get("active_profile") or "").strip()
+    profs = resolved.get("profiles")
+    if ap and isinstance(profs, dict) and isinstance(profs.get(ap), dict):
+        for k, v in profs[ap].items():
+            if k != "description":
+                resolved[k] = v
+    return resolved
+
+
+resolve_active_profile_config = getattr(
+    _runtime_config_mod,
+    "resolve_active_profile_config",
+    _fallback_resolve_active_profile_config,
+)
 
 CONFIG_FILE = ROOT / "config" / "config.json"
 RUNTIME_FILE = ROOT / "data" / "martin-runtime.json"
@@ -46,7 +66,8 @@ def save_json(path, payload):
 
 class MartinStatusChecker:
     def __init__(self):
-        self.config = load_runtime_config(CONFIG_FILE, default={})
+        raw_config = load_runtime_config(CONFIG_FILE, default={})
+        self.config = resolve_active_profile_config(raw_config)
         self.runtime_state = load_json(RUNTIME_FILE, {})
         self.symbol = self.config.get("symbol", "ETH/USDT:USDT")
         self.timeframe = self.config.get("timeframe", "5m")
@@ -62,6 +83,7 @@ class MartinStatusChecker:
             self.config.get("trend_follow_adx_threshold", max(self.adx_threshold + 8.0, 28.0)),
             max(self.adx_threshold + 8.0, 28.0),
         )
+        self.mean_reversion_enabled = bool(self.config.get("mean_reversion_enabled", False))
         self.mean_reversion_adx_max = safe_float(
             self.config.get("mean_reversion_adx_max", max(self.adx_threshold, 20.0)),
             max(self.adx_threshold, 20.0),
@@ -75,7 +97,15 @@ class MartinStatusChecker:
         self.exchange = self._init_exchange()
 
     def _init_exchange(self):
-        return create_exchange_adapter(self.config)
+        return create_exchange_adapter({**self.config, "wsEnabled": False})
+
+    def close(self):
+        close_fn = getattr(self.exchange, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
     def _fetch_balance(self):
         balance = self.exchange.fetch_balance({"type": "swap"})
@@ -203,7 +233,7 @@ class MartinStatusChecker:
             if is_bearish:
                 return "TREND_DOWN", "SHORT"
 
-        if adx <= self.mean_reversion_adx_max:
+        if self.mean_reversion_enabled and adx <= self.mean_reversion_adx_max:
             if rsi <= self.mean_reversion_long_rsi and price <= (ema_fast - atr_band):
                 return "RANGE_MEAN_REVERSION", "LONG"
             if rsi >= self.mean_reversion_short_rsi and price >= (ema_fast + atr_band):
@@ -408,6 +438,8 @@ def main():
         else:
             print(f"Status check failed: {exc}", file=sys.stderr)
         return 1
+    finally:
+        checker.close()
 
     save_json(
         STATE_FILE,

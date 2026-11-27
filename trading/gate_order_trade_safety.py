@@ -55,6 +55,50 @@ class GateOrderTradeSafetyMixin:
             0.0,
         )
 
+    def _gate_conservative_profit_pct(
+        self,
+        position: Dict[str, Any],
+        current_profit_pct: Optional[float],
+    ) -> Optional[float]:
+        """Clamp live ROI against both WS lastPr and markPx to prevent Gate 1027/1030 rejections."""
+        if current_profit_pct is None or not self._is_gate_exchange():
+            return current_profit_pct
+        try:
+            base_profit = self._safe_float(current_profit_pct, 0.0)
+            side = str(
+                (position or {}).get("side")
+                or ((position or {}).get("info") or {}).get("holdSide")
+                or getattr(getattr(self, "state", None), "position_side", "")
+                or ""
+            ).lower()
+            if side not in {"long", "short"}:
+                return current_profit_pct
+            candidates: List[float] = []
+            mark_fn = getattr(self, "_live_mark_price_from_ws", None)
+            if callable(mark_fn):
+                m_px = self._safe_float(mark_fn(position), 0.0)
+                if m_px > 0:
+                    candidates.append(m_px)
+            else:
+                m_px = self._safe_float((position or {}).get("markPrice"), 0.0)
+                if m_px > 0:
+                    candidates.append(m_px)
+            last_fn = getattr(self, "_live_price_from_ws", None)
+            if callable(last_fn):
+                l_px = self._safe_float(last_fn(None, allow_rest=False), 0.0)
+                if l_px > 0:
+                    candidates.append(l_px)
+            if not candidates:
+                return current_profit_pct
+            worst_ref_px = max(candidates) if side == "short" else min(candidates)
+            profit_fn = getattr(self, "_position_profit_pct", None)
+            if not callable(profit_fn):
+                return current_profit_pct
+            ref_profit = self._safe_float(profit_fn(position, worst_ref_px), base_profit)
+            return min(base_profit, ref_profit)
+        except Exception:
+            return current_profit_pct
+
     def _protective_stop_target(
         self,
         position: Dict[str, Any],
@@ -75,6 +119,9 @@ class GateOrderTradeSafetyMixin:
         Existing stops are never loosened by this method: the core
         ``_should_update_protective_stop`` gate still accepts only tighter prices.
         """
+        effective_profit_pct = self._gate_conservative_profit_pct(
+            position, current_profit_pct
+        )
         extra_kw = (
             {"override_lock_profit_pct": override_lock_profit_pct}
             if override_lock_profit_pct is not None
@@ -82,15 +129,15 @@ class GateOrderTradeSafetyMixin:
         )
         target = super()._protective_stop_target(
             position,
-            current_profit_pct=current_profit_pct,
+            current_profit_pct=effective_profit_pct,
             best_profit_pct=best_profit_pct,
             trail_ratio=trail_ratio,
             **extra_kw,
         )
-        if target is not None or not self._is_gate_exchange() or current_profit_pct is None:
+        if target is not None or not self._is_gate_exchange() or effective_profit_pct is None:
             return target
 
-        current_profit = self._safe_float(current_profit_pct, 0.0)
+        current_profit = self._safe_float(effective_profit_pct, 0.0)
         arm_buffer = self._gate_protective_stop_arm_buffer_pct()
         lockable_profit = max(current_profit - arm_buffer, 0.0)
         if lockable_profit <= 0:

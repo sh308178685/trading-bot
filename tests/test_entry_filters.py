@@ -797,6 +797,7 @@ class Round18SwingTpAndMakerFirstEntryTests(unittest.TestCase):
             'trail_desc': 'test',
         }
         bot._arm_protective_stop = lambda *a, **kw: False
+        bot._live_price_from_ws = lambda *a, **kw: 0.0
         bot._clear_wick_prearm = lambda *a, **kw: None
         self.assertTrue(bot.check_trailing_tp({'side': 'long', 'contracts': 0.0021, 'markPrice': 64112.0}))
 
@@ -1246,6 +1247,7 @@ class Round25GateSafetyOverrideAndEarlyWallBufferTests(unittest.TestCase):
         bot._save_runtime_state = lambda *a, **kw: None
         bot._clear_wick_prearm = lambda *a, **kw: None
         bot._arm_protective_stop = lambda *a, **kw: False
+        bot._live_price_from_ws = lambda *a, **kw: 0.0
         bot.state = martin.RuntimeState(
             bot_state='IN_STRATEGY',
             position_side='short',
@@ -1272,6 +1274,545 @@ class Round25GateSafetyOverrideAndEarlyWallBufferTests(unittest.TestCase):
         }
         triggered = bot.check_trailing_tp(pos)
         self.assertFalse(triggered)
+
+
+class Round27SafetyFeeAndGateTests(unittest.TestCase):
+    """2026-11-26 第二十七轮：Gate先挂后撤零裸奔止损+双基准钳制、WS假新鲜修复、Maker优先平仓、SR跨位防自锁与单测事件隔离测试。"""
+
+    def test_gate_protective_stop_places_new_before_canceling_old_and_survives_rejection(self):
+        import threading
+        from trading.gate_order_trade_safety import GateOrderTradeSafetyMixin
+
+        class DummyGateBot(GateOrderTradeSafetyMixin, martin.MartinBot):
+            pass
+
+        bot = DummyGateBot.__new__(DummyGateBot)
+        bot.symbol = 'BTC/USDT:USDT'
+        bot.leverage = 3
+        bot.protective_stop_enabled = True
+        bot.protective_stop_min_profit_pct = 0.0054
+        bot.protective_stop_profit_lock_ratio = 0.65
+        bot.protective_stop_update_step_pct = 0.001
+        bot.protective_stop_trigger_type = 'mark_price'
+        bot.protective_stop_execute_price = 0.0
+        bot.trailing_min_abs_drawdown_pct = 0.0018
+        bot.state_lock = threading.RLock()
+        bot.action_lock = threading.RLock()
+        bot._exit_in_progress = threading.Event()
+        bot._save_runtime_state = lambda *a, **kw: None
+        bot._write_live_snapshot = lambda *a, **kw: None
+        bot._new_client_order_id = lambda: 'cid-new'
+        bot._is_gate_exchange = lambda: True
+
+        pos = {'side': 'short', 'entryPrice': 60000.0, 'contracts': 0.0011, 'leverage': 3, 'info': {}}
+        bot.get_active_position = lambda: pos
+        bot.state = martin.RuntimeState(
+            bot_state='IN_STRATEGY',
+            position_side='short',
+            layer=1,
+            best_profit_pct=0.012,
+            protective_stop_active=True,
+            protective_stop_order_id='stop-be',
+            protective_stop_client_oid='cid-be',
+            protective_stop_price=59952.0,
+        )
+
+        call_order = []
+
+        class MockGateExchange:
+            name = 'gate'
+            _supports_position_hint = True
+            should_fail_place = True
+
+            def modify_tpsl_order(self, *a, **kw):
+                raise NotImplementedError()
+
+            def place_position_stop_loss(self, *a, **kw):
+                call_order.append(('place', kw.get('position') is not None))
+                if self.should_fail_place:
+                    raise RuntimeError('gate {"code":"1027","label":"AUTO_TRIGGER_PRICE_GREATE_MARK"}')
+                return {'id': 'stop-tighter', 'clientOrderId': kw.get('client_oid')}
+
+            def cancel_position_stop_loss(self, *a, **kw):
+                call_order.append(('cancel', kw.get('order_id')))
+                return {'id': kw.get('order_id'), 'status': 'canceled'}
+
+        bot.exchange = MockGateExchange()
+
+        # 1) 新单遭遇 1027 拒单时：旧保本单绝不被撤销，且进入退避冷却不刷屏
+        self.assertFalse(bot._arm_protective_stop(pos, 0.010, 'WS移动止盈激活', best_profit_pct=0.012, trail_ratio=0.25))
+        self.assertEqual(call_order, [('place', True)])
+        self.assertTrue(bot.state.protective_stop_active)
+        self.assertEqual(bot.state.protective_stop_order_id, 'stop-be')
+        self.assertGreater(bot._protective_stop_retry_after, 0.0)
+        # 冷却期内重复调用立即短路，不再打 API
+        self.assertFalse(bot._arm_protective_stop(pos, 0.010, 'WS移动止盈激活', best_profit_pct=0.012, trail_ratio=0.25))
+        self.assertEqual(len(call_order), 1)
+
+        # 2) 冷却结束后重试成功：先挂新单 stop-tighter，再撤旧单 stop-be
+        call_order.clear()
+        bot._protective_stop_retry_after = 0.0
+        bot.exchange.should_fail_place = False
+        self.assertTrue(bot._arm_protective_stop(pos, 0.010, 'WS移动止盈激活', best_profit_pct=0.012, trail_ratio=0.25))
+        self.assertEqual(call_order, [('place', True), ('cancel', 'stop-be')])
+        self.assertEqual(bot.state.protective_stop_order_id, 'stop-tighter')
+
+    def test_gate_dual_basis_blocks_premature_breakeven_when_mark_lags_last_price(self):
+        from trading.gate_order_trade_safety import GateOrderTradeSafetyMixin
+
+        class DummyGateBot(GateOrderTradeSafetyMixin, martin.MartinBot):
+            pass
+
+        bot = DummyGateBot.__new__(DummyGateBot)
+        bot.leverage = 3
+        bot.pre_tp_breakeven_enabled = True
+        bot.pre_tp_breakeven_trigger_pct = 0.0055
+        bot.pre_tp_breakeven_lock_pct = 0.0030
+        bot.state = martin.RuntimeState(bot_state='IN_STRATEGY', position_side='short', layer=1, activated=False, best_profit_pct=0.0060)
+        bot._is_gate_exchange = lambda: True
+        bot._live_price_from_ws = lambda *a, **kw: 60380.0   # +0.595% ROE
+        mark_holder = {'px': 60460.0}                        # +0.198% ROE (lags lastPr)
+        bot._live_mark_price_from_ws = lambda *a, **kw: mark_holder['px']
+        armed = []
+        bot._arm_protective_stop = lambda *a, **kw: armed.append(kw) or True
+        pos = {'side': 'short', 'entryPrice': 60500.0, 'contracts': 0.0011, 'leverage': 3}
+
+        self.assertFalse(bot._maybe_arm_pre_tp_breakeven(pos, 0.00595, source='WS'))
+        self.assertEqual(len(armed), 0)
+
+        mark_holder['px'] = 60415.0  # +0.421% ROE > 0.30% + 0.05%
+        self.assertTrue(bot._maybe_arm_pre_tp_breakeven(pos, 0.00595, source='WS'))
+        self.assertEqual(len(armed), 1)
+
+    def test_ws_is_fresh_requires_real_inbound_frames_not_outbound_ping(self):
+        import time as _time
+        from trading.exchanges.gate import GateWebSocketClient
+        ws = GateWebSocketClient({'wsEnabled': False, 'wsFreshSeconds': 15})
+        now = _time.time()
+        with ws._lock:
+            ws._status['public']['last_message_at'] = now - 20.0
+            ws._status['public']['last_pong_at'] = now - 20.0
+        self.assertFalse(ws.is_fresh('public'))
+
+        # 收到服务端 Pong 且距上次业务推送未超 60s -> 视为鲜活
+        ws._handle_raw_message(json.dumps({'channel': 'futures.pong'}))
+        self.assertTrue(ws.is_fresh('public'))
+
+        # 若业务推送已断流超过 60s（即使有 Pong），也必须判定失活回退 REST
+        with ws._lock:
+            ws._status['public']['last_message_at'] = _time.time() - 75.0
+        self.assertFalse(ws.is_fresh('public'))
+
+    def test_close_position_maker_first_fills_or_falls_back_to_taker(self):
+        import threading
+        bot = make_filter_bot(exit_maker_first_enabled=True, exit_maker_wait_seconds=0.5)
+        bot.symbol = 'BTC/USDT:USDT'
+        bot.config = {'close_slippage_pct': 0.001}
+        bot.action_lock = threading.RLock()
+        bot.price_precision = 0.1
+        bot._price_to_precision = lambda p: round(float(p), 1)
+        bot._normalize_amount = lambda a: round(float(a), 4)
+        bot._live_price_from_ws = lambda *a, **kw: 60400.0
+
+        orders_created = []
+        mode = {'maker_status': 'closed'}
+
+        class DummyEx:
+            def fetch_ticker(self, sym):
+                return {'bid': 60399.5, 'ask': 60400.5, 'last': 60400.0}
+
+            def fetch_order(self, oid, sym):
+                if oid == 'ord-1':
+                    return {'id': oid, 'status': mode['maker_status'], 'filled': 0.0011 if mode['maker_status'] == 'closed' else 0.0}
+                return {'id': oid, 'status': 'closed', 'filled': 0.0011}
+
+            def cancel_order(self, oid, sym):
+                return {'id': oid, 'status': 'canceled'}
+
+        bot.exchange = DummyEx()
+        bot._create_order_idempotent = lambda otype, side, amt, price, params=None: (
+            orders_created.append((otype, side, amt, price, dict(params or {})))
+            or {'id': f'ord-{len(orders_created)}'}
+        )
+
+        # 1) Maker 一档挂单成交 -> 不发 Taker 单
+        pos = {'side': 'short', 'contracts': 0.0011}
+        bot.close_position(pos, prefer_maker=True)
+        self.assertEqual(len(orders_created), 1)
+        self.assertTrue(orders_created[0][4].get('postOnly'))
+        self.assertAlmostEqual(orders_created[0][3], 60399.5)
+
+        # 2) Maker 被 POC 撤单 -> 自动无缝回退 Taker 限价单
+        orders_created.clear()
+        mode['maker_status'] = 'canceled'
+        bot.close_position(pos, prefer_maker=True)
+        self.assertEqual(len(orders_created), 2)
+        self.assertTrue(orders_created[0][4].get('postOnly'))
+        self.assertFalse(orders_created[1][4].get('postOnly', False))
+        self.assertGreater(orders_created[1][3], 60400.5)
+
+    def test_sr_gate_clears_role_flipped_vp_watch_and_ignores_unclosed_vp_pierce(self):
+        bot = make_filter_bot(
+            sr_timeframe='1h',
+            sr_entry_gate_enabled=True,
+            sr_gate_zone_atr_multiplier=0.45,
+            sr_gate_breakout_buffer_atr_multiplier=0.25,
+            sr_gate_breakout_confirm_bars=1,
+        )
+        # 1h 已收盘均在 60608.46 下方（60540, 60510），最后一根未收盘盘中短暂摸到 60621.1
+        df_1h = pd.DataFrame([
+            {'timestamp': 1700000000000 + idx * 3600_000, 'open': c, 'high': c + 15.0, 'low': c - 15.0, 'close': c, 'volume': 50.0}
+            for idx, c in enumerate([60580.0, 60540.0, 60510.0, 60621.1])
+        ])
+        bot.fetch_ohlcv_df = lambda timeframe=None, limit=100: df_1h.copy()
+        trend_ctx = {'market_state': 'TREND_DOWN', 'signal': 'SHORT', 'ema_fast': 60610.0, 'atr': 120.0, 'rsi': 40.0}
+
+        # 盘中上刺 VP 60608.46 时，不应将未站稳的上方 VP 误锁为支撑
+        sr_spike = {
+            'current_price': 60621.10,
+            'atr': 600.0,
+            'vp_levels': [60608.46, 61045.94],
+            'key_support': [60608.46, 60000.0],
+            'key_resistance': [61045.94],
+        }
+        res1 = bot._sr_entry_gate_check('short', trend_ctx, sr_spike)
+        self.assertFalse(res1['blocked'])
+        self.assertIsNone(bot._sr_gate_watch)
+
+        # 即便旧内存中残留了 60608.46 的 watch，当价格回落至 60596.30（重回 60608.46 下方阻力侧），也应立即解锁
+        bot._sr_gate_watch = {'side': 'short', 'level': 60608.46, 'breakout_price': 60458.46}
+        sr_back_below = {
+            'current_price': 60596.30,
+            'atr': 600.0,
+            'vp_levels': [60608.46, 61045.94],
+            'key_support': [60000.0],
+            'key_resistance': [60608.46, 61045.94],
+        }
+        res2 = bot._sr_entry_gate_check('short', trend_ctx, sr_back_below)
+        self.assertFalse(res2['blocked'])
+        self.assertIsNone(bot._sr_gate_watch)
+
+    def test_tee_stream_default_never_touches_production_events_file(self):
+        import io, tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_prod = Path(tmpdir) / 'prod-events.jsonl'
+            old_events = martin.EVENTS_FILE
+            martin.EVENTS_FILE = fake_prod
+            try:
+                tee = martin.TeeStream(io.StringIO(), io.StringIO(), heartbeat_sec=300.0)
+                tee.write("📋 首仓: SELL 0.0006 @ 64850.0\n")
+                tee.flush()
+                self.assertFalse(fake_prod.exists())
+            finally:
+                martin.EVENTS_FILE = old_events
+
+    def test_dynamic_sizing_step_tolerance_unified_across_all_entry_checks(self):
+        bot = make_filter_bot(
+            dynamic_target_avg_sizing_enabled=True,
+            entry_amount_refresh_tolerance=0.01,
+            structure_refresh_threshold=0.008,
+            leverage=3,
+        )
+        bot.amount_precision = 0.0001
+        bot._market = lambda: {'precision': {'amount': 0.0001, 'price': 0.1}, 'limits': {'amount': {'min': 0.0001}}}
+        bot._normalize_amount = lambda a: round(float(a), 4)
+        bot._price_to_precision = lambda p: round(float(p), 1)
+        bot._is_add_order_plan_spacing_valid = lambda p: True
+
+        orders = [{'id': 'o1', 'side': 'sell', 'type': 'limit', 'amount': 0.0011, 'price': 61000.0}]
+        plan = {
+            'order_side': 'sell',
+            'side': 'short',
+            'amount': 0.0012,
+            'entry_price': 61000.0,
+            'execute_price': 61000.0,
+            'trigger_price': 0.0,
+            'avg_price': 60500.0,
+            'layer_margin': 24.4,
+        }
+        s1 = bot._stabilize_plan_amount_with_existing_entry(plan, orders)
+        self.assertAlmostEqual(s1['amount'], 0.0011)
+        self.assertTrue(bot._entry_orders_match_plan(orders, plan))
+        s2 = bot._preserve_existing_entry_price_for_amount_rebuild(plan, orders, 60600.0)
+        self.assertFalse(s2.get('sticky_existing_price_for_rebuild', False))
+        self.assertEqual(bot._entry_order_refresh_reason(orders, plan), "")
+
+    def test_place_first_order_always_invokes_class_method_pending_check_without_extra_rest(self):
+        import threading
+        from unittest import mock
+
+        bot = make_filter_bot(first_order_ratio=0.04, leverage=3, min_balance=2.0)
+        bot.symbol = 'BTC/USDT:USDT'
+        bot.state_lock = threading.RLock()
+        bot.action_lock = threading.RLock()
+        bot._exit_in_progress = threading.Event()
+        bot.get_balance_snapshot = lambda: {'equity': 550.0}
+        bot._calculate_order_margin = lambda desired, snap, tag: 22.0
+
+        open_order_calls = []
+        bot.fetch_open_orders = lambda: open_order_calls.append(1) or []
+
+        # 1) 实例字典中无覆盖时，类方法 _has_pending_entry_order 仍必被调用（本地残留挂单身份拦截，且不二次请求 fetch_open_orders）
+        self.assertNotIn('_has_pending_entry_order', bot.__dict__)
+        bot.state = martin.RuntimeState(bot_state='IDLE', pending_entry_order_id='local-pending-1')
+        self.assertFalse(bot.place_first_order('short', 61000.0))
+        self.assertEqual(len(open_order_calls), 1)
+
+        # 2) 类级别 patch (不在实例 __dict__ 中) 同样能正常生效拦截
+        open_order_calls.clear()
+        bot.state = martin.RuntimeState(bot_state='IDLE')
+        with mock.patch.object(martin.MartinBot, '_has_pending_entry_order', return_value=True) as patched_chk:
+            self.assertFalse(bot.place_first_order('short', 61000.0))
+            patched_chk.assert_called_once_with('sell', open_orders=[])
+        self.assertEqual(len(open_order_calls), 1)
+
+    def test_preserve_existing_price_recomputes_dynamic_margin_without_ping_pong(self):
+        bot = make_filter_bot(
+            dynamic_target_avg_sizing_enabled=True,
+            dynamic_target_rebound_base=0.44,
+            dynamic_target_rebound_min=0.36,
+            dynamic_sizing_min_scale=0.85,
+            dynamic_sizing_max_scale=1.50,
+            entry_amount_refresh_tolerance=0.01,
+            structure_refresh_threshold=0.008,
+            leverage=3,
+            first_order_ratio=0.04,
+            phase1_first_order_ratio=0.04,
+            phase1_max_layers=3,
+            phase1_layer_multipliers=[1.0, 1.15, 1.35],
+        )
+        bot.amount_precision = 0.0001
+        bot._market = lambda: {'precision': {'amount': 0.0001, 'price': 0.1}, 'limits': {'amount': {'min': 0.0001}}}
+        bot._normalize_amount = lambda a: round(float(a), 4)
+        bot._price_to_precision = lambda p: round(float(p), 1)
+        bot._is_add_order_plan_spacing_valid = lambda p: True
+        bot._is_sane_pending_entry_price = lambda p: True
+        bot._is_structure_price_valid_for_side = lambda side, cur, avg, price: price > max(cur, avg)
+        bot._phase_config = lambda phase: {
+            'first_order_ratio': 0.04,
+            'max_layers': 3,
+            'layer_multipliers': [1.0, 1.15, 1.35],
+        }
+        bot._calculate_order_margin = lambda desired, snap, label: desired
+
+        position = {'side': 'short', 'contracts': 0.001, 'entryPrice': 60477.6}
+        orders = [{'id': 'l2-1', 'side': 'sell', 'type': 'limit', 'amount': 0.0012, 'price': 60893.4}]
+        # 候选价短暂跳到 61585.9 时 gap>=1.8% 触发 gap_step=0.03，按 61585.9 算出 amount=0.0014
+        far_desired, _ = bot._compute_desired_add_layer_margin(
+            phase_cfg=bot._phase_config('PHASE1'),
+            layer_num=2,
+            phase_layer_index=1,
+            base_equity=550.23,
+            position=position,
+            avg_price=60477.6,
+            entry_price=61585.9,
+        )
+        plan = {
+            'phase': 'PHASE1',
+            'layer_num': 2,
+            'phase_layer_index': 1,
+            'order_side': 'sell',
+            'side': 'short',
+            'amount': bot._normalize_amount((far_desired * 3.0) / 61585.9),
+            'entry_price': 61585.9,
+            'execute_price': 61585.9,
+            'trigger_price': 0.0,
+            'source': 'STRUCTURE',
+            'sr': {'timeframe': '1h'},
+            'avg_price': 60477.6,
+            'current_price': 60550.0,
+            'layer_margin': far_desired,
+            'base_equity': 550.23,
+            'balance_snapshot': {'safe_tradable_margin': 450.0},
+            'position': position,
+        }
+        self.assertAlmostEqual(plan['amount'], 0.0014)
+        rebuilt = bot._preserve_existing_entry_price_for_amount_rebuild(plan, orders, 60550.0)
+        # 沿用 60893.4 旧价重算后目标数量回到 0.0013，与现有 0.0012 相差 1 步在容差内，必须保持原单不撤单重挂
+        self.assertFalse(rebuilt.get('sticky_existing_price_for_rebuild', False))
+        self.assertTrue(rebuilt.get('sticky_existing_price', False))
+        self.assertAlmostEqual(rebuilt['execute_price'], 60893.4)
+        self.assertAlmostEqual(rebuilt['amount'], 0.0012)
+        self.assertTrue(bot._entry_orders_match_plan(orders, rebuilt))
+
+    def test_orderbook_wall_cooldown_blocks_single_poll_flicker_and_clears_after_confirmed_recovery(self):
+        from unittest import mock
+
+        bot = make_filter_bot(
+            derivatives_flow_gate_enabled=True,
+            orderbook_gate_enabled=True,
+            orderbook_short_max_bid_ask_ratio=2.60,
+            orderbook_wall_cooldown_sec=180.0,
+            orderbook_wall_clear_confirm_polls=2,
+        )
+        ctx_short = {'market_state': 'TREND_DOWN', 'signal': 'SHORT'}
+
+        with mock.patch.object(martin.time, 'time', return_value=1000.0):
+            bot._fetch_derivatives_snapshot = lambda: {
+                'taker_lsr': 0.90,
+                'oi_change_pct': 0.002,
+                'funding_rate': 0.0001,
+                'bid_ask_ratio': 5.76,
+            }
+            r1 = bot._derivatives_flow_gate_check('short', ctx_short)
+            self.assertTrue(r1['blocked'])
+            self.assertIn('托盘墙过厚', r1['reason'])
+
+        # 22 秒后瞬时回落到 2.30（仍偏买方且未过冷却）-> 必须继续拦截
+        with mock.patch.object(martin.time, 'time', return_value=1022.0):
+            bot._fetch_derivatives_snapshot = lambda: {
+                'taker_lsr': 0.90,
+                'oi_change_pct': 0.002,
+                'funding_rate': 0.0001,
+                'bid_ask_ratio': 2.30,
+            }
+            r2 = bot._derivatives_flow_gate_check('short', ctx_short)
+            self.assertTrue(r2['blocked'])
+            self.assertIn('记忆冷却中', r2['reason'])
+
+        # 单次采样跌到健康区 1.50（第 1/2 次确认）-> 仍拦截防闪断，第 2/2 次连续健康后提前放行
+        with mock.patch.object(martin.time, 'time', return_value=1042.0):
+            bot._fetch_derivatives_snapshot = lambda: {
+                'taker_lsr': 0.90,
+                'oi_change_pct': 0.002,
+                'funding_rate': 0.0001,
+                'bid_ask_ratio': 1.50,
+            }
+            r3 = bot._derivatives_flow_gate_check('short', ctx_short)
+            self.assertTrue(r3['blocked'])
+            self.assertIn('恢复确认=1/2', r3['reason'])
+
+        with mock.patch.object(martin.time, 'time', return_value=1062.0):
+            r4 = bot._derivatives_flow_gate_check('short', ctx_short)
+            self.assertFalse(r4['blocked'])
+
+    def test_tee_stream_throttles_phase1_cap_and_max_layer_warnings(self):
+        import io
+        buf = io.StringIO()
+        tee = martin.TeeStream(io.StringIO(), buf, heartbeat_sec=300.0)
+        msg = "⚠️ 已达 PHASE1 阶段上限 3，等待亏损达到 5.00% 或更深层级后再切到 PHASE2\n"
+        tee.write(msg)
+        tee.write("\n")
+        tee.write(msg)
+        tee.write("\n")
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1)
+
+    def test_sync_state_preserves_layer3_under_dynamic_target_avg_sizing(self):
+        import threading
+
+        bot = make_filter_bot(
+            dynamic_target_avg_sizing_enabled=True,
+            dynamic_sizing_max_scale=1.50,
+            first_order_ratio=0.04,
+            leverage=3,
+            max_layers=7,
+            layer_multipliers=[1.0, 1.15, 1.35, 1.65, 2.0, 2.5, 3.1],
+        )
+        bot.symbol = 'BTC/USDT:USDT'
+        bot.state_lock = threading.RLock()
+        bot.action_lock = threading.RLock()
+        bot.state = martin.RuntimeState(
+            symbol='BTC/USDT:USDT',
+            bot_state='IN_STRATEGY',
+            position_side='short',
+            layer=3,
+            pending_layer=3,
+            phase='PHASE1',
+            last_phase='PHASE1',
+            entry_price=61124.17,
+            initial_balance=550.23,
+            last_known_contracts=0.0045,
+            last_fill_price=61585.9,
+            last_fill_order_id='36028841445100542',
+            last_fill_amount=0.0021,
+            last_fill_price_source='trade_history',
+        )
+        position = {
+            'side': 'short',
+            'contracts': 0.0045,
+            'entryPrice': 61124.17,
+            'markPrice': 61580.0,
+        }
+        bot._fetch_active_position = lambda suppress_error=False: (True, position)
+        bot.fetch_open_orders = lambda: []
+        bot._force_sync_position_side = lambda *args, **kwargs: True
+        bot._cancel_wrong_direction_entry_orders = lambda *args, **kwargs: True
+        bot.get_wallet_balance = lambda: 550.18
+        bot._current_phase = lambda pos, current_price=0.0: 'PHASE2' if bot.state.layer >= 4 else 'PHASE1'
+        bot._repair_phase2_start_layer = lambda: False
+        bot._normalize_amount = lambda a: round(float(a), 4)
+        bot._ensure_verified_last_fill_price = lambda *args, **kwargs: True
+        bot._write_live_snapshot = lambda *args, **kwargs: None
+        bot._save_runtime_state = lambda: None
+
+        # 静态 estimate_current_layer 会因 0.0045 > 0.004348 估成 4 层，但动态补仓包络校验必须保住真实 layer=3
+        self.assertEqual(bot.estimate_current_layer(0.0045, 61124.17, 550.23), 4)
+        bot.sync_state_with_exchange()
+        self.assertEqual(bot.state.layer, 3)
+        self.assertEqual(bot.state.phase, 'PHASE1')
+
+
+
+
+class Round28MultiLayerTrailingStopTests(unittest.TestCase):
+    """2026-11-28 第二十八轮：多层解套两段式移动止损（锁+0.26%保本 + 28%呼吸空间吃大波段）测试。"""
+
+    def test_multi_layer_trailing_stop_widens_drawdown_and_holds_pullback_above_breakeven(self):
+        import threading
+        bot = make_filter_bot(
+            leverage=3,
+            fee_rate=0.0005,
+            maker_fee_rate=0.0002,
+            phase2_trailing_activation_min_pct=0.0050,
+            shallow_counter_trailing_activation_pct=0.0050,
+            max_loss_pct=0.20,
+            multi_layer_trailing_stop_enabled=True,
+            multi_layer_trailing_drawdown_ratio=0.28,
+            multi_layer_breakeven_lock_pct=0.0026,
+            multi_layer_trailing_min_buffer_pct=0.0024,
+            trailing_drawdown_min_ratio=0.10,
+            trailing_drawdown_layer_multipliers=[1.0, 0.92, 0.84, 0.76],
+            protective_stop_enabled=False,
+        )
+        bot.config = {'maker_fee_rate': 0.0002}
+        act, trail = bot._dynamic_tp_values(adx=26.0, volatility_pct=0.01, layer=3, counter_trend=True, phase='PHASE2')
+        self.assertAlmostEqual(act, 0.0050, places=4)
+        self.assertGreaterEqual(trail, 0.28)
+
+        bot.state_lock = threading.RLock()
+        bot._save_runtime_state = lambda *a, **kw: None
+        bot._clear_wick_prearm = lambda *a, **kw: None
+        bot._arm_protective_stop = lambda *a, **kw: False
+        bot._live_price_from_ws = lambda *a, **kw: 0.0
+        bot.state = martin.RuntimeState(
+            bot_state='IN_STRATEGY',
+            position_side='short',
+            layer=3,
+            phase='PHASE2',
+            activated=True,
+            best_profit_pct=0.0052,
+            trailing_peak_profit_pct=0.0052,
+            active_trailing_drawdown_ratio=0.28,
+            entry_price=61124.2,
+        )
+        pos = {'side': 'short', 'entryPrice': 61124.2, 'markPrice': 61050.8, 'contracts': 0.0045, 'leverage': 3}
+        bot.get_active_position = lambda: pos
+        bot._calculate_profit_pct = lambda *a, **kw: 0.0036
+        bot._build_risk_context = lambda *a, **kw: {
+            'adx': 26.0, 'volatility_pct': 0.01, 'activate_pct': 0.0050,
+            'trail_ratio': 0.28, 'current_price': 61050.8, 'atr': 150.0, 'trail_price': 62000.0,
+        }
+        self.assertFalse(bot.check_trailing_tp(pos))
+
+        pos2 = {'side': 'short', 'entryPrice': 61124.2, 'markPrice': 61073.3, 'contracts': 0.0045, 'leverage': 3}
+        bot.get_active_position = lambda: pos2
+        bot._calculate_profit_pct = lambda *a, **kw: 0.0025
+        bot._build_risk_context = lambda *a, **kw: {
+            'adx': 26.0, 'volatility_pct': 0.01, 'activate_pct': 0.0050,
+            'trail_ratio': 0.28, 'current_price': 61073.3, 'atr': 150.0, 'trail_price': 62000.0,
+        }
+        self.assertTrue(bot.check_trailing_tp(pos2))
 
 
 if __name__ == '__main__':

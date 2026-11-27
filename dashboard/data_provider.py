@@ -10,8 +10,28 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable
 
-from trading.runtime_config import load_runtime_config
+import trading.runtime_config as _runtime_config_mod
 from trading.ledger import ledger_category, normalize_ledger_entry
+
+load_runtime_config = _runtime_config_mod.load_runtime_config
+
+
+def _fallback_resolve_active_profile_config(config: dict[str, Any]) -> dict[str, Any]:
+    resolved = dict(config or {})
+    ap = str(resolved.get("active_profile") or "").strip()
+    profs = resolved.get("profiles")
+    if ap and isinstance(profs, dict) and isinstance(profs.get(ap), dict):
+        for k, v in profs[ap].items():
+            if k != "description":
+                resolved[k] = v
+    return resolved
+
+
+resolve_active_profile_config = getattr(
+    _runtime_config_mod,
+    "resolve_active_profile_config",
+    _fallback_resolve_active_profile_config,
+)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -72,11 +92,12 @@ def age_seconds(timestamp: Any) -> float | None:
         return None
 
 
-CONFIG = load_runtime_config(CONFIG_FILE, default={})
+CONFIG = resolve_active_profile_config(load_runtime_config(CONFIG_FILE, default={}))
 
 
 class DashboardBotProfile:
     def __init__(self, config: dict[str, Any]):
+        config = resolve_active_profile_config(config)
         self.config = config
         self.symbol = config.get("symbol", "ETH/USDT:USDT")
         self.timeframe = config.get("timeframe", "5m")
@@ -116,6 +137,7 @@ class DashboardBotProfile:
             config.get("trend_follow_adx_threshold", max(self.adx_threshold + 8.0, 28.0)),
             max(self.adx_threshold + 8.0, 28.0),
         )
+        self.mean_reversion_enabled = bool(config.get("mean_reversion_enabled", False))
         self.mean_reversion_adx_max = safe_float(
             config.get("mean_reversion_adx_max", max(self.adx_threshold, 20.0)),
             max(self.adx_threshold, 20.0),
