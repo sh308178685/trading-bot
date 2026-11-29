@@ -186,7 +186,7 @@
   "wave_reset_min_pullback_sec": 180.0,
   "wave_reset_retrace_atr_multiplier": 0.45,
   "htf_trend_gate_enabled": true,
-  "htf_trend_gate_atr_buffer": 0.15,
+  "htf_trend_gate_atr_buffer": 0.0,
   "trend_ema_min_spread_atr_ratio": 0.18,
   "phase2_trailing_activation_min_pct": 0.005,
   "layer1_stale_escape_enabled": true,
@@ -408,7 +408,8 @@
       "multi_layer_trailing_stop_enabled": true,
       "multi_layer_trailing_drawdown_ratio": 0.28,
       "multi_layer_breakeven_lock_pct": 0.0026,
-      "multi_layer_trailing_min_buffer_pct": 0.0024
+      "multi_layer_trailing_min_buffer_pct": 0.0024,
+      "htf_trend_gate_atr_buffer": 0.0
     }
   },
   "layer1_ultra_stale_escape_minutes": 60.0,
