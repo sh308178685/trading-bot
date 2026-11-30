@@ -6819,6 +6819,8 @@ class MartinBot:
                 if (
                     last_c < last_o
                     and last_c < prev_c
+                    and price <= last_c
+                    and (live_open <= 0 or price <= live_open)
                     and (ema_fast <= 0 or price < ema_fast)
                     and pullback_ema_ok
                 ):
@@ -6864,6 +6866,8 @@ class MartinBot:
                 if (
                     last_c > last_o
                     and last_c > prev_c
+                    and price >= last_c
+                    and (live_open <= 0 or price >= live_open)
                     and (ema_fast <= 0 or price > ema_fast)
                     and pullback_ema_ok
                 ):

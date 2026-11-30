@@ -1815,5 +1815,46 @@ class Round28MultiLayerTrailingStopTests(unittest.TestCase):
         self.assertTrue(bot.check_trailing_tp(pos2))
 
 
+
+
+class Round30VReversalLiveReleaseGuardTests(unittest.TestCase):
+    """2026-11-30 第三十轮：V反转提前解除必须校验当前实盘K线未重新反抽/砸盘。"""
+
+    def test_v_reversal_short_does_not_release_when_live_candle_turns_bullish(self):
+        import pandas as pd
+        bot = make_filter_bot(
+            timeframe='5m',
+            v_reversal_gate_enabled=True,
+            v_reversal_lookback_bars=24,
+            v_reversal_washout_rsi_short=20.0,
+            v_reversal_bounce_atr_multiplier=0.80,
+            live_candle_counter_atr_ratio=0.45,
+            waterfall_override_enabled=False,
+        )
+        rows = []
+        for _ in range(25):
+            rows.append({'open': 59300.0, 'high': 59350.0, 'low': 59250.0, 'close': 59280.0, 'volume': 100.0, 'rsi': 40.0, 'atr': 170.0})
+        # 07:05 洗盘插针底 58739 (RSI=11.4)
+        rows.append({'open': 59210.0, 'high': 59265.0, 'low': 58739.0, 'close': 59090.0, 'volume': 800.0, 'rsi': 11.4, 'atr': 170.0})
+        # 07:15 暴力反抽至 59213
+        rows.append({'open': 58941.0, 'high': 59240.0, 'low': 58932.0, 'close': 59213.2, 'volume': 340.0, 'rsi': 35.0, 'atr': 170.0})
+        # 07:20 横盘微跌 39 点小阴线
+        rows.append({'open': 59213.2, 'high': 59247.4, 'low': 59082.3, 'close': 59173.8, 'volume': 250.0, 'rsi': 38.0, 'atr': 170.0})
+        # 07:25 当前未收盘K线已重新翻红拉升至 59233.7（涨幅 +59.8 < 0.45*170=76.5，但已吞没前一根小阴线）
+        rows.append({'open': 59173.9, 'high': 59240.0, 'low': 59170.5, 'close': 59233.7, 'volume': 240.0, 'rsi': 44.0, 'atr': 170.0})
+        df = pd.DataFrame(rows)
+        bot.fetch_ohlcv_df = lambda **kw: df
+        bot.add_indicators = lambda d: d
+
+        res = bot._v_reversal_gate_check('short', {
+            'market_state': 'TREND_DOWN',
+            'price': 59233.7,
+            'atr': 170.0,
+            'rsi': 44.0,
+            'ema_fast': 59353.4,
+        })
+        self.assertTrue(res['blocked'], f"Expected V-reversal to stay blocked when live bar turns bullish, got: {res}")
+
+
 if __name__ == '__main__':
     unittest.main()
