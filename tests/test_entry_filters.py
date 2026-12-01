@@ -1856,5 +1856,122 @@ class Round30VReversalLiveReleaseGuardTests(unittest.TestCase):
         self.assertTrue(res['blocked'], f"Expected V-reversal to stay blocked when live bar turns bullish, got: {res}")
 
 
+class Round31OrderbookWallTuningTests(unittest.TestCase):
+    """2026-12-01 第三十一轮：盘口采样深度50档、阈值0.30/3.30、60s冷却与强势反转即时解锁。"""
+
+    def test_fetch_derivatives_snapshot_uses_configured_orderbook_depth_limit(self):
+        from unittest import mock
+
+        bot = make_filter_bot(
+            orderbook_gate_enabled=True,
+            orderbook_depth_limit=50,
+        )
+        bot.symbol = 'BTC/USDT:USDT'
+        captured = {}
+
+        class DummyExchange:
+            def fetch_order_book(self, symbol, limit=20):
+                captured['symbol'] = symbol
+                captured['limit'] = limit
+                # 前20档卖单占优(ratio=0.10)，但后30档有厚买单使前50档整体买/卖比=1.10
+                bids = [[60000.0 - i * 0.1, 1.0 if i < 20 else 10.0] for i in range(60)]
+                asks = [[60000.1 + i * 0.1, 10.0 if i < 20 else 3.0] for i in range(60)]
+                return {'bids': bids, 'asks': asks}
+
+        bot.exchange = DummyExchange()
+        with mock.patch.object(martin.time, 'time', return_value=2000.0):
+            snap = bot._fetch_derivatives_snapshot()
+
+        self.assertIsNotNone(snap)
+        self.assertEqual(captured['limit'], 50)
+        self.assertEqual(snap['orderbook_depth_limit'], 50)
+        # bids[:50] = 20*1 + 30*10 = 320, asks[:50] = 20*10 + 30*3 = 290
+        self.assertAlmostEqual(snap['bid_ask_ratio'], 320.0 / 290.0, places=4)
+
+    def test_orderbook_wall_cooldown_long_strong_reversal_clears_immediately_while_weak_requires_two_polls(self):
+        from unittest import mock
+
+        bot = make_filter_bot(
+            derivatives_flow_gate_enabled=True,
+            orderbook_gate_enabled=True,
+            orderbook_depth_limit=50,
+            orderbook_long_min_bid_ask_ratio=0.30,
+            orderbook_wall_cooldown_sec=60.0,
+            orderbook_wall_clear_confirm_polls=2,
+            orderbook_wall_strong_clear_long_ratio=1.20,
+        )
+        ctx_long = {'market_state': 'TREND_UP', 'signal': 'LONG'}
+
+        # 1) 极端卖墙 (0.15 < 0.30) -> 拦截并进入冷却
+        with mock.patch.object(martin.time, 'time', return_value=1000.0):
+            bot._fetch_derivatives_snapshot = lambda: {
+                'taker_lsr': 1.10, 'oi_change_pct': 0.002, 'funding_rate': 0.0001,
+                'bid_ask_ratio': 0.15, 'orderbook_depth_limit': 50,
+            }
+            r1 = bot._derivatives_flow_gate_check('long', ctx_long)
+            self.assertTrue(r1['blocked'])
+            self.assertIn('盘口前50档', r1['reason'])
+
+        # 2) 21秒后弱恢复到 0.70 (< 1.20) -> 仍需连续2轮确认，第1/2次继续拦截
+        with mock.patch.object(martin.time, 'time', return_value=1021.0):
+            bot._fetch_derivatives_snapshot = lambda: {
+                'taker_lsr': 1.10, 'oi_change_pct': 0.002, 'funding_rate': 0.0001,
+                'bid_ask_ratio': 0.70, 'orderbook_depth_limit': 50,
+            }
+            r2 = bot._derivatives_flow_gate_check('long', ctx_long)
+            self.assertTrue(r2['blocked'])
+            self.assertIn('恢复确认=1/2', r2['reason'])
+
+        # 3) 重新触发卖墙后再强势反转到 1.45 (>= 1.20) -> 立即解锁放行
+        with mock.patch.object(martin.time, 'time', return_value=1042.0):
+            bot._fetch_derivatives_snapshot = lambda: {
+                'taker_lsr': 1.10, 'oi_change_pct': 0.002, 'funding_rate': 0.0001,
+                'bid_ask_ratio': 0.20, 'orderbook_depth_limit': 50,
+            }
+            r3 = bot._derivatives_flow_gate_check('long', ctx_long)
+            self.assertTrue(r3['blocked'])
+
+        with mock.patch.object(martin.time, 'time', return_value=1063.0):
+            bot._fetch_derivatives_snapshot = lambda: {
+                'taker_lsr': 1.10, 'oi_change_pct': 0.002, 'funding_rate': 0.0001,
+                'bid_ask_ratio': 1.45, 'orderbook_depth_limit': 50,
+            }
+            r4 = bot._derivatives_flow_gate_check('long', ctx_long)
+            self.assertFalse(r4['blocked'])
+
+    def test_orderbook_wall_cooldown_short_strong_reversal_clears_immediately(self):
+        from unittest import mock
+
+        bot = make_filter_bot(
+            derivatives_flow_gate_enabled=True,
+            orderbook_gate_enabled=True,
+            orderbook_depth_limit=50,
+            orderbook_short_max_bid_ask_ratio=3.30,
+            orderbook_wall_cooldown_sec=60.0,
+            orderbook_wall_clear_confirm_polls=2,
+            orderbook_wall_strong_clear_short_ratio=0.83,
+        )
+        ctx_short = {'market_state': 'TREND_DOWN', 'signal': 'SHORT'}
+
+        # 买盘墙 4.10 > 3.30 -> 拦截
+        with mock.patch.object(martin.time, 'time', return_value=2000.0):
+            bot._fetch_derivatives_snapshot = lambda: {
+                'taker_lsr': 0.85, 'oi_change_pct': 0.002, 'funding_rate': 0.0001,
+                'bid_ask_ratio': 4.10, 'orderbook_depth_limit': 50,
+            }
+            r1 = bot._derivatives_flow_gate_check('short', ctx_short)
+            self.assertTrue(r1['blocked'])
+            self.assertIn('盘口前50档', r1['reason'])
+
+        # 21秒后强势反转为卖方占优 0.72 <= 0.83 -> 立即解锁放行
+        with mock.patch.object(martin.time, 'time', return_value=2021.0):
+            bot._fetch_derivatives_snapshot = lambda: {
+                'taker_lsr': 0.85, 'oi_change_pct': 0.002, 'funding_rate': 0.0001,
+                'bid_ask_ratio': 0.72, 'orderbook_depth_limit': 50,
+            }
+            r2 = bot._derivatives_flow_gate_check('short', ctx_short)
+            self.assertFalse(r2['blocked'])
+
+
 if __name__ == '__main__':
     unittest.main()

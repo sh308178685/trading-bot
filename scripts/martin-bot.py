@@ -582,21 +582,38 @@ class MartinBot:
             0.0,
         )
         self.orderbook_gate_enabled = bool(self.config.get('orderbook_gate_enabled', True))
+        self.orderbook_depth_limit = min(
+            max(10, int(self._safe_float(self.config.get('orderbook_depth_limit', 50), 50))),
+            100,
+        )
         self.orderbook_long_min_bid_ask_ratio = max(
-            self._safe_float(self.config.get('orderbook_long_min_bid_ask_ratio', 0.38), 0.38),
+            self._safe_float(self.config.get('orderbook_long_min_bid_ask_ratio', 0.30), 0.30),
             0.05,
         )
         self.orderbook_short_max_bid_ask_ratio = max(
-            self._safe_float(self.config.get('orderbook_short_max_bid_ask_ratio', 2.60), 2.60),
+            self._safe_float(self.config.get('orderbook_short_max_bid_ask_ratio', 3.30), 3.30),
             1.0,
         )
         self.orderbook_wall_cooldown_sec = max(
-            self._safe_float(self.config.get('orderbook_wall_cooldown_sec', 180.0), 180.0),
+            self._safe_float(self.config.get('orderbook_wall_cooldown_sec', 60.0), 60.0),
             0.0,
         )
         self.orderbook_wall_clear_confirm_polls = max(
             1,
             int(self._safe_float(self.config.get('orderbook_wall_clear_confirm_polls', 2), 2)),
+        )
+        self.orderbook_wall_strong_clear_long_ratio = max(
+            self._safe_float(self.config.get('orderbook_wall_strong_clear_long_ratio', 1.20), 1.20),
+            1.0,
+        )
+        self.orderbook_wall_strong_clear_short_ratio = min(
+            max(
+                self._safe_float(
+                    self.config.get('orderbook_wall_strong_clear_short_ratio', 0.83), 0.83
+                ),
+                0.05,
+            ),
+            1.0,
         )
         self._orderbook_wall_memory: Dict[str, Dict[str, Any]] = {}
         self._derivatives_snapshot_cache: Optional[Dict[str, Any]] = None
@@ -7892,13 +7909,18 @@ class MartinBot:
             ob_fn = getattr(ex, 'fetch_order_book', None)
             if callable(ob_fn):
                 try:
-                    ob = ob_fn(self.symbol, limit=20)
+                    ob_depth = min(
+                        max(10, int(self._safe_float(getattr(self, 'orderbook_depth_limit', 50), 50))),
+                        100,
+                    )
+                    ob = ob_fn(self.symbol, limit=ob_depth)
                     bids = (ob or {}).get('bids') or []
                     asks = (ob or {}).get('asks') or []
-                    bid_vol = sum(self._safe_float(b[1], 0.0) for b in bids[:20] if len(b) >= 2)
-                    ask_vol = sum(self._safe_float(a[1], 0.0) for a in asks[:20] if len(a) >= 2)
+                    bid_vol = sum(self._safe_float(b[1], 0.0) for b in bids[:ob_depth] if len(b) >= 2)
+                    ask_vol = sum(self._safe_float(a[1], 0.0) for a in asks[:ob_depth] if len(a) >= 2)
                     if bid_vol > 0 and ask_vol > 0:
                         snapshot['bid_ask_ratio'] = bid_vol / ask_vol
+                        snapshot['orderbook_depth_limit'] = ob_depth
                 except Exception as exc:
                     print(f"⚠️ 获取盘口深度数据失败(fail-open): {exc}")
 
@@ -7946,14 +7968,37 @@ class MartinBot:
         short_max_lsr = self._safe_float(getattr(self, 'derivatives_short_max_taker_lsr', 1.38), 1.38)
         oi_drop_block = self._safe_float(getattr(self, 'derivatives_oi_drop_block_pct', 0.0035), 0.0035)
         funding_extreme = self._safe_float(getattr(self, 'funding_rate_extreme_block', 0.0004), 0.0004)
-        ob_long_min = self._safe_float(getattr(self, 'orderbook_long_min_bid_ask_ratio', 0.38), 0.38)
-        ob_short_max = self._safe_float(getattr(self, 'orderbook_short_max_bid_ask_ratio', 2.60), 2.60)
+        ob_depth = min(
+            max(
+                10,
+                int(
+                    self._safe_float(
+                        snap.get('orderbook_depth_limit', getattr(self, 'orderbook_depth_limit', 50)),
+                        50,
+                    )
+                ),
+            ),
+            100,
+        )
+        ob_long_min = self._safe_float(getattr(self, 'orderbook_long_min_bid_ask_ratio', 0.30), 0.30)
+        ob_short_max = self._safe_float(getattr(self, 'orderbook_short_max_bid_ask_ratio', 3.30), 3.30)
         ob_wall_cooldown = max(
-            self._safe_float(getattr(self, 'orderbook_wall_cooldown_sec', 180.0), 180.0),
+            self._safe_float(getattr(self, 'orderbook_wall_cooldown_sec', 60.0), 60.0),
             0.0,
         )
         ob_clear_polls = max(
             1, int(self._safe_float(getattr(self, 'orderbook_wall_clear_confirm_polls', 2), 2))
+        )
+        ob_strong_clear_long = max(
+            self._safe_float(getattr(self, 'orderbook_wall_strong_clear_long_ratio', 1.20), 1.20),
+            1.0,
+        )
+        ob_strong_clear_short = min(
+            max(
+                self._safe_float(getattr(self, 'orderbook_wall_strong_clear_short_ratio', 0.83), 0.83),
+                0.05,
+            ),
+            1.0,
         )
         wall_mem_map = getattr(self, '_orderbook_wall_memory', None)
         if not isinstance(wall_mem_map, dict):
@@ -7991,27 +8036,32 @@ class MartinBot:
                     }
                     info['blocked'] = True
                     info['reason'] = (
-                        f'盘口前20档买/卖墙比={bid_ask_ratio:.2f} < {ob_long_min:.2f}（上方卖单压盘墙过厚），暂缓开多'
+                        f'盘口前{ob_depth}档买/卖墙比={bid_ask_ratio:.2f} < {ob_long_min:.2f}（上方卖单压盘墙过厚），暂缓开多'
                     )
                     return info
                 if ob_wall_cooldown > 0 and 'long' in wall_mem_map:
                     mem = wall_mem_map['long']
                     elapsed = now_ts - self._safe_float(mem.get('ts'), 0.0)
                     if 0.0 <= elapsed < ob_wall_cooldown:
-                        clear_threshold = min(ob_long_min / 0.70, 0.85)
-                        if bid_ask_ratio >= clear_threshold:
-                            mem['healthy_polls'] = int(mem.get('healthy_polls', 0)) + 1
+                        if bid_ask_ratio >= ob_strong_clear_long:
+                            wall_mem_map.pop('long', None)
                         else:
-                            mem['healthy_polls'] = 0
-                        if mem['healthy_polls'] < ob_clear_polls:
-                            info['blocked'] = True
-                            info['reason'] = (
-                                f"盘口压盘墙记忆冷却中(前值={self._safe_float(mem.get('ratio'), 0.0):.2f}, "
-                                f"当前={bid_ask_ratio:.2f}, 已过{int(elapsed)}s/{int(ob_wall_cooldown)}s, "
-                                f"恢复确认={mem['healthy_polls']}/{ob_clear_polls})，防瞬时撤单诱多"
-                            )
-                            return info
-                    wall_mem_map.pop('long', None)
+                            clear_threshold = min(ob_long_min / 0.70, 0.85)
+                            if bid_ask_ratio >= clear_threshold:
+                                mem['healthy_polls'] = int(mem.get('healthy_polls', 0)) + 1
+                            else:
+                                mem['healthy_polls'] = 0
+                            if mem['healthy_polls'] < ob_clear_polls:
+                                info['blocked'] = True
+                                info['reason'] = (
+                                    f"盘口压盘墙记忆冷却中(前值={self._safe_float(mem.get('ratio'), 0.0):.2f}, "
+                                    f"当前={bid_ask_ratio:.2f}, 已过{int(elapsed)}s/{int(ob_wall_cooldown)}s, "
+                                    f"恢复确认={mem['healthy_polls']}/{ob_clear_polls})，防瞬时撤单诱多"
+                                )
+                                return info
+                            wall_mem_map.pop('long', None)
+                    else:
+                        wall_mem_map.pop('long', None)
         elif side == 'short':
             if taker_lsr > 0 and taker_lsr > short_max_lsr:
                 info['blocked'] = True
@@ -8042,27 +8092,32 @@ class MartinBot:
                     }
                     info['blocked'] = True
                     info['reason'] = (
-                        f'盘口前20档买/卖墙比={bid_ask_ratio:.2f} > {ob_short_max:.2f}（下方买单托盘墙过厚），暂缓开空'
+                        f'盘口前{ob_depth}档买/卖墙比={bid_ask_ratio:.2f} > {ob_short_max:.2f}（下方买单托盘墙过厚），暂缓开空'
                     )
                     return info
                 if ob_wall_cooldown > 0 and 'short' in wall_mem_map:
                     mem = wall_mem_map['short']
                     elapsed = now_ts - self._safe_float(mem.get('ts'), 0.0)
                     if 0.0 <= elapsed < ob_wall_cooldown:
-                        clear_threshold = max(ob_short_max * 0.70, 1.25)
-                        if bid_ask_ratio <= clear_threshold:
-                            mem['healthy_polls'] = int(mem.get('healthy_polls', 0)) + 1
+                        if bid_ask_ratio <= ob_strong_clear_short:
+                            wall_mem_map.pop('short', None)
                         else:
-                            mem['healthy_polls'] = 0
-                        if mem['healthy_polls'] < ob_clear_polls:
-                            info['blocked'] = True
-                            info['reason'] = (
-                                f"盘口托盘墙记忆冷却中(前值={self._safe_float(mem.get('ratio'), 0.0):.2f}, "
-                                f"当前={bid_ask_ratio:.2f}, 已过{int(elapsed)}s/{int(ob_wall_cooldown)}s, "
-                                f"恢复确认={mem['healthy_polls']}/{ob_clear_polls})，防瞬时闪断空在吸收底"
-                            )
-                            return info
-                    wall_mem_map.pop('short', None)
+                            clear_threshold = max(ob_short_max * 0.70, 1.25)
+                            if bid_ask_ratio <= clear_threshold:
+                                mem['healthy_polls'] = int(mem.get('healthy_polls', 0)) + 1
+                            else:
+                                mem['healthy_polls'] = 0
+                            if mem['healthy_polls'] < ob_clear_polls:
+                                info['blocked'] = True
+                                info['reason'] = (
+                                    f"盘口托盘墙记忆冷却中(前值={self._safe_float(mem.get('ratio'), 0.0):.2f}, "
+                                    f"当前={bid_ask_ratio:.2f}, 已过{int(elapsed)}s/{int(ob_wall_cooldown)}s, "
+                                    f"恢复确认={mem['healthy_polls']}/{ob_clear_polls})，防瞬时闪断空在吸收底"
+                                )
+                                return info
+                            wall_mem_map.pop('short', None)
+                    else:
+                        wall_mem_map.pop('short', None)
 
         return _allow(
             f'衍生品流向健康(LSR={taker_lsr:.2f}, OI变化={oi_change_pct*100:+.2f}%, 费率={funding_rate*100:.4f}%, 盘口比={bid_ask_ratio:.2f})'
