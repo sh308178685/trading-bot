@@ -1973,5 +1973,106 @@ class Round31OrderbookWallTuningTests(unittest.TestCase):
             self.assertFalse(r2['blocked'])
 
 
+class Round32HtfWilderRsiAndEntryCadenceTests(unittest.TestCase):
+    """2026-12-02 第三十二轮：1h RSI Wilder RMA 对齐、ADX 启动门槛 23 与 V 反 12 根窗口验证。"""
+
+    def test_htf_rsi_uses_wilder_rma_avoiding_sma_false_overbought_spike(self):
+        import pandas as pd
+
+        bot = make_filter_bot(
+            htf_trend_gate_enabled=True,
+            sr_timeframe='1h',
+            fast_ema_period=20,
+            slow_ema_period=50,
+            atr_period=14,
+            rsi_period=14,
+            htf_rsi_extreme_oversold_block=26.0,
+            htf_rsi_extreme_overbought_block=74.0,
+        )
+        # 构造真实场景：前 51 根震荡且在第 49-50 根出现较大回撤(-350)，随后 14 根温和缓涨(+75 间夹小回调 -15)
+        # SMA(14) 会在大阴线滑出 14 根窗口的瞬间虚飙到 >85 触发误锁；Wilder RMA 保留前期跌幅记忆，维持在 <74 正常区间
+        closes = [60000.0]
+        for i in range(48):
+            closes.append(closes[-1] + (100.0 if i % 2 == 0 else -110.0))
+        closes.append(closes[-1] - 380.0)
+        closes.append(closes[-1] - 320.0)
+        for i in range(14):
+            closes.append(closes[-1] + (75.0 if i not in (4, 9) else -15.0))
+        rows = [
+            {'open': c - 20.0, 'high': c + 40.0, 'low': c - 40.0, 'close': c, 'volume': 500.0}
+            for c in closes
+        ]
+        df_htf = pd.DataFrame(rows)
+        bot.fetch_ohlcv_df = lambda **kw: df_htf
+
+        # 验证同样数据下旧 SMA RSI > 85，而新 Wilder RMA 不应被误判为极端超买
+        delta = df_htf['close'].diff()
+        sma_g = delta.clip(lower=0.0).rolling(14).mean().iloc[-1]
+        sma_l = (-delta.clip(upper=0.0)).rolling(14).mean().iloc[-1]
+        sma_rsi = 100.0 - (100.0 / (1.0 + sma_g / sma_l))
+        self.assertGreater(sma_rsi, 85.0)
+
+        res = bot._htf_trend_gate_check('long', {
+            'market_state': 'TREND_UP',
+            'price': closes[-1],
+        })
+        self.assertFalse(res['blocked'], f"Wilder RMA should not falsely block moderate climb: {res}")
+
+    def test_trend_follow_adx_23_emits_long_signal_during_early_breakout(self):
+        bot = make_filter_bot(
+            trend_follow_enabled=True,
+            trend_follow_adx_threshold=23.0,
+            rsi_threshold=50.0,
+            mean_reversion_enabled=False,
+            trend_ema_min_spread_atr_ratio=0.18,
+            mean_reversion_entry_atr_ratio=0.35,
+            mean_reversion_adx_max=20.0,
+            mean_reversion_long_rsi=35.0,
+            mean_reversion_short_rsi=65.0,
+        )
+        row = {
+            'close': 60200.0,
+            'ema_fast': 60050.0,
+            'ema_slow': 59900.0,
+            'rsi': 62.0,
+            'adx': 24.5,
+            'atr': 120.0,
+        }
+        state, sig = bot._entry_bias_from_row(row)
+        self.assertEqual((state, sig), ('TREND_UP', 'LONG'))
+
+    def test_v_reversal_lookback_12_expires_climax_after_one_hour(self):
+        import pandas as pd
+
+        bot = make_filter_bot(
+            timeframe='5m',
+            v_reversal_gate_enabled=True,
+            v_reversal_lookback_bars=12,
+            v_reversal_washout_rsi_long=80.0,
+            v_reversal_bounce_atr_multiplier=0.80,
+            live_candle_counter_atr_ratio=0.45,
+            waterfall_override_enabled=False,
+        )
+        rows = []
+        # 20 根前有一次狂热冲顶 RSI=85 @ 60600，随后 15 根温和消化，已超出 12 根回看窗口
+        for _ in range(10):
+            rows.append({'open': 60200.0, 'high': 60250.0, 'low': 60150.0, 'close': 60220.0, 'volume': 100.0, 'rsi': 55.0, 'atr': 120.0})
+        rows.append({'open': 60300.0, 'high': 60600.0, 'low': 60290.0, 'close': 60550.0, 'volume': 500.0, 'rsi': 85.0, 'atr': 120.0})
+        for _ in range(15):
+            rows.append({'open': 60350.0, 'high': 60400.0, 'low': 60320.0, 'close': 60370.0, 'volume': 150.0, 'rsi': 58.0, 'atr': 120.0})
+        df = pd.DataFrame(rows)
+        bot.fetch_ohlcv_df = lambda **kw: df
+        bot.add_indicators = lambda d: d
+
+        res = bot._v_reversal_gate_check('long', {
+            'market_state': 'TREND_UP',
+            'price': 60370.0,
+            'atr': 120.0,
+            'rsi': 58.0,
+            'ema_fast': 60330.0,
+        })
+        self.assertFalse(res['blocked'], f"Climax older than 12 bars should expire: {res}")
+
+
 if __name__ == '__main__':
     unittest.main()

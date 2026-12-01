@@ -412,8 +412,8 @@ class MartinBot:
         self.adx_threshold = self.config.get('adx_threshold', 16.5)
         self.trend_follow_enabled = bool(self.config.get('trend_follow_enabled', True))
         self.trend_follow_adx_threshold = self._safe_float(
-            self.config.get('trend_follow_adx_threshold', max(self.adx_threshold + 8.0, 28.0)),
-            max(self.adx_threshold + 8.0, 28.0),
+            self.config.get('trend_follow_adx_threshold', max(self.adx_threshold + 6.5, 23.0)),
+            max(self.adx_threshold + 6.5, 23.0),
         )
         self.mean_reversion_enabled = bool(self.config.get('mean_reversion_enabled', False))
         self.mean_reversion_adx_max = self._safe_float(
@@ -762,7 +762,7 @@ class MartinBot:
         # 全部由K线/指标判定，反弹夭折或恢复顺势推进后自动解除
         self.v_reversal_gate_enabled = bool(self.config.get('v_reversal_gate_enabled', True))
         self.v_reversal_lookback_bars = min(
-            max(10, int(self._safe_float(self.config.get('v_reversal_lookback_bars', 24), 24))),
+            max(10, int(self._safe_float(self.config.get('v_reversal_lookback_bars', 12), 12))),
             24,
         )
         self.v_reversal_washout_rsi_short = self._safe_float(
@@ -7758,11 +7758,12 @@ class MartinBot:
         buf_mult = self._safe_float(getattr(self, 'htf_trend_gate_atr_buffer', 0.15), 0.15)
         buf = htf_atr * buf_mult if htf_atr > 0 else 0.0
         side = info['side']
-        # 大周期极端 RSI 硬锁：1h RSI < 26 暴跌末端禁追空，1h RSI > 74 狂拉末端禁追多
+        # 大周期极端 RSI 硬锁：使用标准 Wilder 平滑(RMA)与交易所图表对齐，避免 SMA 虚高误锁
         try:
+            rsi_p = max(2, int(getattr(self, 'rsi_period', 14) or 14))
             delta = closes.diff()
-            gain = delta.clip(lower=0.0).rolling(14).mean()
-            loss = (-delta.clip(upper=0.0)).rolling(14).mean()
+            gain = delta.clip(lower=0.0).ewm(alpha=1.0 / rsi_p, adjust=False, min_periods=rsi_p).mean()
+            loss = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / rsi_p, adjust=False, min_periods=rsi_p).mean()
             last_gain = self._safe_float(gain.iloc[-1], 0.0)
             last_loss = self._safe_float(loss.iloc[-1], 0.0)
             if last_loss > 0:
