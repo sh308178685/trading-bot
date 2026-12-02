@@ -2074,5 +2074,124 @@ class Round32HtfWilderRsiAndEntryCadenceTests(unittest.TestCase):
         self.assertFalse(res['blocked'], f"Climax older than 12 bars should expire: {res}")
 
 
+class Round33StaleEscapeGuardPreTpAndMakerPriceTests(unittest.TestCase):
+    """2026-12-02 第三十三轮：顺势推进免杀超时撤退、护城河 0.72%->0.42% 与 Maker 滞后报价防 POC 拒单。"""
+
+    def test_stale_escape_skips_when_position_is_pushing_with_trend(self):
+        import types
+        from datetime import datetime, timedelta
+
+        bot = make_filter_bot(
+            layer1_stale_escape_enabled=True,
+            layer1_stale_escape_minutes=45.0,
+            layer1_ultra_stale_escape_minutes=60.0,
+            layer1_stale_breakeven_pct=0.0038,
+            layer1_ultra_stale_min_profit_pct=0.0038,
+        )
+        past_146m = (datetime.now() - timedelta(minutes=146)).isoformat(timespec='seconds')
+        bot.state = types.SimpleNamespace(
+            layer=1,
+            activated=False,
+            last_fill_time=past_146m,
+            position_side='short',
+        )
+        pos_short = {'side': 'short', 'contracts': 0.001}
+        # 空单持仓 146m 但正顺势下推 (RSI=32.9 < 45, 非逆势) -> 禁止超时强平放飞主浪
+        self.assertFalse(
+            bot._check_layer1_stale_escape(pos_short, 0.0040, {'adx': 37.3, 'rsi': 32.9, 'counter_trend': False})
+        )
+        # 若横盘钝化 (RSI=50.0，不在顺势推进区) 且盈利 >= 0.38% -> 仍正常微利撤退
+        self.assertTrue(
+            bot._check_layer1_stale_escape(pos_short, 0.0039, {'adx': 19.0, 'rsi': 50.0, 'counter_trend': False})
+        )
+        # 多单顺势上推 (RSI=60.0 > 55, 非逆势) -> 同样禁止超时强平
+        bot.state.position_side = 'long'
+        pos_long = {'side': 'long', 'contracts': 0.001}
+        self.assertFalse(
+            bot._check_layer1_stale_escape(pos_long, 0.0045, {'adx': 35.0, 'rsi': 60.0, 'counter_trend': False})
+        )
+
+    def test_pre_tp_breakeven_widened_to_72bps_trigger_and_42bps_lock(self):
+        bot = make_filter_bot(
+            leverage=3,
+            protective_stop_enabled=True,
+            protective_stop_min_profit_pct=0.0054,
+            protective_stop_profit_lock_ratio=0.62,
+            pre_tp_breakeven_enabled=True,
+            pre_tp_breakeven_trigger_pct=0.0072,
+            pre_tp_breakeven_lock_pct=0.0042,
+        )
+        bot.state = martin.RuntimeState(
+            bot_state='IN_STRATEGY',
+            position_side='short',
+            layer=1,
+            activated=False,
+            best_profit_pct=0.0060,
+            entry_price=59726.4,
+        )
+        armed_calls = []
+        bot._arm_protective_stop = lambda pos, **kw: (armed_calls.append(kw) or True)
+        pos = {'side': 'short', 'entryPrice': 59726.4, 'contracts': 0.0011}
+
+        # 浮盈 0.60% < 0.72% -> 不提前挂紧保护单，留出呼吸空间
+        self.assertFalse(bot._maybe_arm_pre_tp_breakeven(pos, 0.0060, source="WS"))
+        self.assertEqual(len(armed_calls), 0)
+
+        # 浮盈 0.74% >= 0.72% -> 挂单锁 +0.42% ROE
+        bot.state.best_profit_pct = 0.0074
+        self.assertTrue(bot._maybe_arm_pre_tp_breakeven(pos, 0.0074, source="WS"))
+        self.assertEqual(len(armed_calls), 1)
+        self.assertAlmostEqual(armed_calls[0]['override_lock_profit_pct'], 0.0042, places=4)
+
+    def test_close_position_maker_clamps_lagged_rest_ticker_against_live_ws_price(self):
+        import threading
+
+        bot = make_filter_bot(exit_maker_first_enabled=True, exit_maker_wait_seconds=0.5)
+        bot.symbol = 'BTC/USDT:USDT'
+        bot.config = {'close_slippage_pct': 0.001}
+        bot.action_lock = threading.RLock()
+        bot.price_precision = 0.1
+        bot._price_to_precision = lambda p: round(float(p), 1)
+        bot._normalize_amount = lambda a: round(float(a), 4)
+
+        orders_created = []
+
+        class LaggedTickerEx:
+            def __init__(self, bid, ask):
+                self._bid = bid
+                self._ask = ask
+
+            def fetch_ticker(self, sym):
+                return {'bid': self._bid, 'ask': self._ask, 'last': self._bid}
+
+            def fetch_order(self, oid, sym):
+                return {'id': oid, 'status': 'closed', 'filled': 0.001}
+
+            def cancel_order(self, oid, sym):
+                return {'id': oid, 'status': 'canceled'}
+
+        bot._create_order_idempotent = lambda otype, side, amt, price, params=None: (
+            orders_created.append((otype, side, amt, price, dict(params or {})))
+            or {'id': f'ord-{len(orders_created)}'}
+        )
+
+        # 场景1：平空(buy)，WS 实时价已跌至 60440.8，但 REST ticker 滞后停在 bid=60454.0 -> 必须钳制到 60440.7 避免 POC 拒单
+        bot._live_price_from_ws = lambda *a, **kw: 60440.8
+        bot.exchange = LaggedTickerEx(bid=60454.0, ask=60454.1)
+        bot.close_position({'side': 'short', 'contracts': 0.001}, prefer_maker=True)
+        self.assertEqual(len(orders_created), 1)
+        self.assertTrue(orders_created[0][4].get('postOnly'))
+        self.assertAlmostEqual(orders_created[0][3], 60440.7, places=1)
+
+        # 场景2：平多(sell)，WS 实时价已涨至 60500.0，但 REST ticker 滞后停在 ask=60485.0 -> 必须钳制到 60500.1
+        orders_created.clear()
+        bot._live_price_from_ws = lambda *a, **kw: 60500.0
+        bot.exchange = LaggedTickerEx(bid=60484.9, ask=60485.0)
+        bot.close_position({'side': 'long', 'contracts': 0.001}, prefer_maker=True)
+        self.assertEqual(len(orders_created), 1)
+        self.assertTrue(orders_created[0][4].get('postOnly'))
+        self.assertAlmostEqual(orders_created[0][3], 60500.1, places=1)
+
+
 if __name__ == '__main__':
     unittest.main()

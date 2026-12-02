@@ -676,11 +676,11 @@ class MartinBot:
         # 提前保本护城河：未激活移动止盈前，第1层浮盈达标即提前挂交易所微利保本保护单
         self.pre_tp_breakeven_enabled = bool(self.config.get('pre_tp_breakeven_enabled', False))
         self.pre_tp_breakeven_trigger_pct = max(
-            self._safe_float(self.config.get('pre_tp_breakeven_trigger_pct', 0.0055), 0.0055),
+            self._safe_float(self.config.get('pre_tp_breakeven_trigger_pct', 0.0072), 0.0072),
             0.0,
         )
         self.pre_tp_breakeven_lock_pct = max(
-            self._safe_float(self.config.get('pre_tp_breakeven_lock_pct', 0.0024), 0.0024),
+            self._safe_float(self.config.get('pre_tp_breakeven_lock_pct', 0.0042), 0.0042),
             0.0,
         )
         # 目标解套均价动态反推补仓量（带安全倍率护栏）
@@ -1752,8 +1752,8 @@ class MartinBot:
             return False
         if self.state.activated or int(getattr(self.state, 'layer', 1) or 1) != 1:
             return False
-        trigger_pct = self._safe_float(getattr(self, 'pre_tp_breakeven_trigger_pct', 0.0055), 0.0055)
-        lock_pct = self._safe_float(getattr(self, 'pre_tp_breakeven_lock_pct', 0.0024), 0.0024)
+        trigger_pct = self._safe_float(getattr(self, 'pre_tp_breakeven_trigger_pct', 0.0072), 0.0072)
+        lock_pct = self._safe_float(getattr(self, 'pre_tp_breakeven_lock_pct', 0.0042), 0.0042)
         if trigger_pct <= 0 or lock_pct <= 0 or lock_pct >= trigger_pct:
             return False
         peak_pct = max(
@@ -5993,11 +5993,13 @@ class MartinBot:
                     step = self._price_step()
                     tick_gap = step if step > 0 else max(current_price * 0.0001, 0.1)
                     if close_side == 'buy':
-                        maker_price = bid_px if bid_px > 0 else current_price
+                        passive_live = max(current_price - tick_gap, tick_gap)
+                        maker_price = min(bid_px, passive_live) if bid_px > 0 else passive_live
                         if ask_px > 0 and maker_price >= ask_px:
                             maker_price = max(ask_px - tick_gap, tick_gap)
                     else:
-                        maker_price = ask_px if ask_px > 0 else current_price
+                        passive_live = current_price + tick_gap
+                        maker_price = max(ask_px, passive_live) if ask_px > 0 else passive_live
                         if bid_px > 0 and maker_price <= bid_px:
                             maker_price = bid_px + tick_gap
                     maker_price = self._price_to_precision(maker_price)
@@ -8163,6 +8165,16 @@ class MartinBot:
         pos_side = str(position.get('side') or getattr(self.state, 'position_side', '') or '').lower()
         is_counter = bool((context or {}).get('counter_trend', False))
         rsi = self._safe_float((context or {}).get('rsi'), 50.0)
+        # 顺势推进中禁止因持仓超时误杀主浪（空单 RSI < 45 或多单 RSI > 55 且非逆势）
+        momentum_pushing = (
+            not is_counter
+            and (
+                (pos_side == 'long' and rsi > 55.0)
+                or (pos_side == 'short' and rsi > 0 and rsi < 45.0)
+            )
+        )
+        if momentum_pushing:
+            return False
         momentum_weak = (
             is_counter
             or (pos_side == 'long' and rsi > 0 and rsi < 48.0)
