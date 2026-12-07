@@ -18,6 +18,13 @@ from typing import Any
 import ccxt
 import websockets
 
+from trading.gate_submission_absence import (
+    GateFuturesRest,
+    submission_absence_confirmed,
+    submission_deadline,
+    submission_scope,
+)
+
 from .base import ExchangeAdapter
 
 
@@ -140,7 +147,7 @@ class GateWebSocketClient:
             with contextlib.suppress(Exception):
                 asyncio.run_coroutine_threadsafe(self._close_connection(), self._loop).result(timeout=5)
             for task in list(self._tasks):
-                task.cancel()
+                self._loop.call_soon_threadsafe(task.cancel)
             self._loop.call_soon_threadsafe(self._loop.stop)
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
@@ -148,6 +155,8 @@ class GateWebSocketClient:
         self._loop = None
         self._tasks = []
         self._started = False
+        with self._lock:
+            self._status["started"] = False
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -222,33 +231,43 @@ class GateWebSocketClient:
                     self._url, ping_interval=None, close_timeout=5, open_timeout=10
                 ) as websocket:
                     self._connection = websocket
-                    self._set_channel_state("public", connected=True, last_error=None, bump_reconnect=True)
-                    now_connected = time.time()
+                    self._set_channel_state("public", connected=True, bump_reconnect=True)
                     with self._lock:
-                        self._status["public"]["connected_at"] = now_connected
-                        self._status["public"]["last_pong_at"] = now_connected
+                        self._status["public"]["last_error"] = None
+                        self._status["public"]["connected_at"] = time.time()
                         self._status["public"]["subscriptions"] = [f"futures.tickers:{self.inst_id}"]
                     await self._subscribe(websocket)
-                    ping_task = asyncio.create_task(self._ping_loop(websocket))
+                    tasks = [
+                        asyncio.create_task(self._receive_messages(websocket)),
+                        asyncio.create_task(self._ping_loop(websocket)),
+                    ]
                     try:
-                        async for raw_message in websocket:
-                            if self._stop_event.is_set():
-                                break
-                            self._handle_raw_message(raw_message)
+                        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                        for task in done:
+                            task.result()
                     finally:
-                        ping_task.cancel()
-                        with contextlib.suppress(Exception):
-                            await ping_task
-            except asyncio.CancelledError:
-                break
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
             except Exception as exc:
-                self._set_channel_state("public", connected=False, last_error=str(exc))
-                if self._stop_event.is_set():
-                    break
-                await asyncio.sleep(self.reconnect_delay)
+                self._set_channel_state("public", last_error=str(exc))
             finally:
                 self._connection = None
-                self._set_channel_state("public", connected=False)
+                with self._lock:
+                    self._status["public"].update(
+                        connected=False, last_message_at=None, last_pong_at=None,
+                        subscriptions=[],
+                    )
+                    self._ticker.clear()
+
+            if not self._stop_event.is_set():
+                await asyncio.sleep(self.reconnect_delay)
+
+    async def _receive_messages(self, websocket: Any) -> None:
+        async for raw_message in websocket:
+            if self._stop_event.is_set():
+                break
+            self._handle_raw_message(raw_message)
 
     async def _subscribe(self, websocket: Any) -> None:
         payload = {
@@ -319,6 +338,7 @@ class GateExchangeAdapter(ExchangeAdapter):
     """REST adapter for Gate API v4 USDT perpetual futures."""
 
     _supports_position_hint = True
+    supports_confirmed_stops = True
 
     def __init__(self, config: dict[str, Any]):
         super().__init__(config)
@@ -330,6 +350,7 @@ class GateExchangeAdapter(ExchangeAdapter):
             self.margin_mode = "cross"
         self.rest = self._create_rest_client()
         self._markets: dict[str, dict[str, Any]] = {}
+        self._submission_absence_observations: dict = {}
         # WS 公共行情（futures.tickers）：wsEnabled 开启时自动启动，供实时风控用
         self.inst_id = self.symbol.split(":")[0].replace("/", "_")
         self.ws = GateWebSocketClient(config)
@@ -350,7 +371,7 @@ class GateExchangeAdapter(ExchangeAdapter):
         return getattr(self.rest, name)
 
     def _create_rest_client(self) -> ccxt.gate:
-        client = ccxt.gate({
+        client = GateFuturesRest({
             "apiKey": self.config.get("apiKey", ""),
             "secret": self.config.get("secretKey", self.config.get("secret", "")),
             "enableRateLimit": True,
@@ -465,10 +486,7 @@ class GateExchangeAdapter(ExchangeAdapter):
                 item[field] = self._base_amount(symbol, item[field])
         info = item.get("info") or {}
         initial = info.get("initial") if isinstance(info.get("initial"), dict) else {}
-        if not item.get("clientOrderId"):
-            item["clientOrderId"] = str(
-                initial.get("text") or info.get("text") or ""
-            ).strip()
+        item["clientOrderId"] = self._order_client_identity(item)
         if item.get("reduceOnly") is None:
             if "is_reduce_only" in initial:
                 item["reduceOnly"] = bool(initial.get("is_reduce_only"))
@@ -506,6 +524,18 @@ class GateExchangeAdapter(ExchangeAdapter):
         options = {"settle": self.settle, "marginMode": self.margin_mode}
         options.update(params or {})
         return self._map_order(self.rest.create_order(symbol, type, side, self._contracts(symbol, amount), price, options))
+
+    def prepare_submission(self, intent: dict[str, Any], *, conditional: bool, symbol: str) -> None:
+        """Bind the saved intent to this contract, credential, and expiry before its POST."""
+        scope = submission_scope(self, intent, conditional=conditional, symbol=symbol)
+        if scope is not None:
+            intent["gate_submission"] = scope
+
+    def submission_deadline(self, intent: dict[str, Any]):
+        return submission_deadline(self.rest, intent)
+
+    def submission_absence_confirmed(self, intent: dict[str, Any], *, conditional: bool, symbol: str) -> bool:
+        return submission_absence_confirmed(self, intent, conditional=conditional, symbol=symbol)
 
     def cancel_all_orders(self, symbol: str | None = None, params: dict[str, Any] | None = None):
         options = {"settle": self.settle, **(params or {})}
@@ -581,13 +611,12 @@ class GateExchangeAdapter(ExchangeAdapter):
     def _order_client_identity(row: dict[str, Any]) -> str:
         info = row.get("info") or {}
         initial = info.get("initial") if isinstance(info.get("initial"), dict) else {}
-        return str(
-            row.get("clientOrderId")
-            or info.get("text")
-            or info.get("clientOrderId")
-            or initial.get("text")
-            or ""
-        ).strip()
+        fields = (row.get("clientOrderId"), initial.get("text"), info.get("text"), info.get("clientOrderId"))
+        values = [str(value).strip() for value in fields if value]
+        custom = {value for value in values if value.startswith("t-")}
+        if len(custom) > 1:
+            return ""
+        return next(iter(custom)) if custom else next(iter(values), "")
 
     def _find_order_by_client_identity(
         self,
@@ -646,11 +675,11 @@ class GateExchangeAdapter(ExchangeAdapter):
             )
             if matched is not None:
                 return matched
-        if direct_error is not None:
+        if isinstance(direct_error, ccxt.OrderNotFound):
             raise direct_error
         raise ccxt.OrderNotFound(
             f"Gate client order {expected_client_oid} was not found"
-        )
+        ) from direct_error
 
     def create_trigger_order(self, symbol: str, side: str, amount: float, trigger_price: float, price: float | None = None, trigger_type: str = "mark_price", order_type: str = "limit", params: dict[str, Any] | None = None, trigger_direction: str = "stop") -> dict[str, Any]:
         # trigger_direction: "stop" -> stopLossPrice（止损方向触发）；
@@ -709,7 +738,10 @@ class GateExchangeAdapter(ExchangeAdapter):
         mapped.setdefault("price", price)
         if mapped.get("reduceOnly") is None and "reduceOnly" in options:
             mapped["reduceOnly"] = bool(options.get("reduceOnly"))
-        if client_oid and not mapped.get("clientOrderId"):
+        # A direct acknowledgement with a server ID belongs to this exact POST.
+        # A later open-order list cannot infer ownership from the generic "api" tag.
+        if client_oid and (not mapped.get("clientOrderId") or
+                           (mapped.get("id") and mapped["clientOrderId"] == "api")):
             mapped["clientOrderId"] = client_oid
         return mapped
 

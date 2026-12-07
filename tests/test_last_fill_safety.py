@@ -792,7 +792,8 @@ class LayerSpacingTests(unittest.TestCase):
         }
 
         self.assertTrue(bot._submit_add_order_plan(plan))
-        self.assertEqual(lock_observations, [True, True, True, False])
+        # Position check, write-ahead intent, submit, ACK, state commit all hold the trade lock.
+        self.assertEqual(lock_observations, [True] * 5 + [False])
         self.assertEqual(len(bot.exchange.created_orders), 1)
 
     def test_cancel_boundary_fill_blocks_replacement_order(self):
@@ -873,7 +874,7 @@ class FirstOrderConcurrencyTests(unittest.TestCase):
         )
 
         self.assertTrue(bot.place_first_order("long", 100.0))
-        self.assertEqual(lock_observations, [True, True, True, False])
+        self.assertEqual(lock_observations, [True] * 5 + [False])
         self.assertEqual(bot.state.pending_entry_order_id, "order-1")
         self.assertEqual(bot.state.bot_state, "IN_STRATEGY")
 
@@ -1962,6 +1963,49 @@ class StateSyncTests(unittest.TestCase):
 
 
 class IdempotencyTests(unittest.TestCase):
+    def test_gate_generic_tag_only_recovers_acknowledged_entry(self):
+        bot = make_bot("short", layer=1)
+        bot.state.pending_entry_order_id = "server-2"
+        bot.state.pending_entry_client_oid = "t-martin-confirmed"
+        bot.state.pending_entry_amount = 1.0
+        row = dict(id="server-2", clientOrderId="api", type="trigger", side="sell",
+                   symbol=bot.symbol, amount=1.0, reduceOnly=False)
+        self.assertTrue(bot._is_owned_entry_order(row))
+        for changes in (dict(id="foreign"), dict(symbol="OTHER"), dict(side="buy"),
+                        dict(amount=2.0), dict(reduceOnly=True), dict(clientOrderId="manual")):
+            self.assertFalse(bot._is_owned_entry_order(dict(row, **changes)))
+
+    def test_submission_timeout_persists_one_client_id_and_recovers_without_resend(self):
+        from copy import deepcopy
+        bot = make_bot("long", layer=1)
+        snapshots, sends = [], []
+        bot._save_runtime_state = lambda: snapshots.append(deepcopy(bot.state))
+        def accept_then_timeout(oid):
+            self.assertEqual(snapshots[-1].entry_submission["client_oid"], oid)
+            sends.append(oid)
+            raise TimeoutError()
+        with self.assertRaises(TimeoutError):
+            bot._send_planned_entry(2, "buy", 0.1, 99.0, 0, accept_then_timeout)
+        bot.state = deepcopy(snapshots[-1])  # restart from last durable image
+        bot._resolve_order_id_from_client_oid = lambda oid: None
+        with self.assertRaises(RuntimeError):
+            bot._send_planned_entry(2, "buy", 0.1, 99.0, 0, accept_then_timeout)
+        self.assertEqual(len(sends), 1)
+        bot._resolve_order_id_from_client_oid = lambda oid: "accepted-2" if oid == sends[0] else None
+        bot._recover_entry_submission()
+        self.assertIsNone(snapshots[-1].entry_submission)
+        self.assertEqual(bot.state.pending_entry_order_id, "accepted-2")
+        self.assertEqual(bot.state.pending_entry_client_oid, sends[0])
+        self.assertEqual(bot.state.pending_layer, 2)
+
+    def test_submission_aborts_before_network_if_persistence_fails(self):
+        bot = make_bot("long")
+        def disk_full():
+            raise OSError("disk full")
+        bot._save_runtime_state = disk_full
+        with self.assertRaises(OSError):
+            bot._send_planned_entry(1, "buy", 1.0, 100.0, 500, lambda oid: self.fail("order sent"))
+
     def test_entry_and_trigger_orders_always_carry_client_oid(self):
         bot = make_bot("long")
 

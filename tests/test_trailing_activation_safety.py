@@ -95,6 +95,21 @@ class TrailingActivationSafetyTests(unittest.TestCase):
                 self.assertTrue(self.step(bot, position, path))
                 self.assertTrue(bot.state.activated)
 
+    def test_ws_position_api_error_preserves_active_protection(self):
+        bot, _ = self.make_case(profit=-0.5)
+        bot.state.activated = True
+        bot.state.trailing_peak_profit_pct = 0.012
+        before = asdict(bot.state)
+        bot._realtime_position_snapshot = lambda: bot._POSITION_API_ERROR
+        bot._synthetic_runtime_position = mock.Mock()
+        bot._position_profit_pct = mock.Mock()
+        bot._ws_risk_step()
+        self.assertEqual(asdict(bot.state), before)
+        bot._synthetic_runtime_position.assert_not_called()
+        bot._position_profit_pct.assert_not_called()
+        bot._arm_protective_stop.assert_not_called()
+        bot._execute_exit_pipeline.assert_not_called()
+
     def test_hard_stop_is_independent_of_activation(self):
         for path in ("poll", "ws"):
             with self.subTest(path=path):

@@ -47,7 +47,7 @@ import contextlib
 import io
 import site
 import uuid
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, List
@@ -65,7 +65,13 @@ for extra_path in (DEPS_DIR, LEGACY_DEPS_DIR, USER_SITE):
 
 from trading.exchanges import create_exchange_adapter
 from trading.runtime_config import load_runtime_config
+from trading.entry_submission import EntrySubmissionMixin
+from trading.submission_outcome import insufficient_funds_rejection
+from trading.exit_limit import trailing_limit
 from trading.ledger import normalize_ledger_entry
+from trading import disaster_stop
+from trading.fill_journal import FillJournal
+from trading.entry_gate_anchor import gate_anchor_fields, restore_gate_anchor
 
 import pandas as pd
 
@@ -343,14 +349,19 @@ class RuntimeState:
     pending_entry_amount: float = 0.0
     pending_entry_order_id: str = ""
     pending_entry_client_oid: str = ""
+    entry_submission: Optional[dict] = None
     last_fill_price: float = 0.0
     last_fill_time: str = ""
+    cycle_first_order_id: str = ""
+    cycle_first_client_oid: str = ""
     last_fill_order_id: str = ""
     last_fill_amount: float = 0.0
     last_fill_price_source: str = ""
     unresolved_fill_order_id: str = ""
     unresolved_fill_accounted_amount: float = 0.0
     zero_fill_canceled_entry_order_id: str = ""
+    server_stop_intents: dict = field(default_factory=dict)
+    server_stop_receipts: dict = field(default_factory=dict)
     protective_stop_active: bool = False
     protective_stop_order_id: str = ""
     protective_stop_client_oid: str = ""
@@ -375,7 +386,7 @@ class RuntimeState:
     last_update: str = ""
 
 
-class MartinBot:
+class MartinBot(EntrySubmissionMixin):
     def __init__(self, config_path=None):
         if config_path is None:
             config_path = ROOT / 'config' / 'config.json'
@@ -397,6 +408,7 @@ class MartinBot:
         # 策略参数
         # =========================
         self.symbol = self.config.get('symbol', 'ETH/USDT:USDT')
+        self._fill_journal = FillJournal.for_config(self.runtime_file.parent, self.config, self.symbol)
         self.leverage = self.config.get('leverage', 3)
         self.timeframe = self.config.get('timeframe', '5m')
         self.sr_timeframe = self.config.get('sr_timeframe', '1h')
@@ -1046,14 +1058,13 @@ class MartinBot:
         self._protective_stop_retry_after = 0.0
         self._protective_stop_fail_streak = 0
         self._stale_protective_stop_ids: List[str] = []
-        self._last_exit_fill_price = 0.0
-        self._last_exit_fill_ts = 0.0
 
         self.exchange = self._init_exchange()
         self.markets = None
 
         self.state = RuntimeState(symbol=self.symbol)
         self._load_runtime_state()
+        self._replay_first_entry_order()
         self._last_risk_log_profit_pct = self.state.best_profit_pct
 
     # =========================================================
@@ -1725,6 +1736,8 @@ class MartinBot:
                 client_oid=client_oid,
             )
             new_order_id = str(response.get('id', '') or '')
+            self._journal_update('order', response, 'protective_exit', '插针预挂止盈',
+                                 client_oid, target_price, conditional=True)
             with self.state_lock:
                 self.state.wick_prearm_active = True
                 self.state.wick_prearm_order_id = new_order_id
@@ -1851,6 +1864,31 @@ class MartinBot:
                     callable(getattr(self, '_is_gate_exchange', None))
                     and self._is_gate_exchange()
                 )
+                if disaster_stop.supported(self):
+                    response = disaster_stop.place_profit(self, live_position, {
+                        'hold_side': target['hold_side'],
+                        'trigger_type': self.protective_stop_trigger_type,
+                        'trigger_price': target['trigger_price'],
+                        'execute_price': self.protective_stop_execute_price,
+                    })
+                    target['trigger_price'] = response['confirmedPrice']
+                    with self.state_lock:
+                        self.state.protective_stop_active = True
+                        self.state.protective_stop_order_id = str(response['id'])
+                        self.state.protective_stop_client_oid = response['confirmedClientId']
+                        self.state.protective_stop_price = target['trigger_price']
+                        self.state.server_stop_intents.pop('profit', None)
+                    self._save_runtime_state()
+                    if order_id and order_id != str(response['id']):
+                        try:
+                            self.exchange.cancel_position_stop_loss(self.symbol, order_id=order_id)
+                            disaster_stop.forget_receipt(self, order_id)
+                        except Exception:
+                            self._stale_protective_stop_ids.append(order_id)
+                    self._protective_stop_retry_after = 0.0
+                    self._protective_stop_fail_streak = 0
+                    print(f"🛡️ {reason}: Gate 已确认保护止损 @ {target['trigger_price']:.2f}")
+                    return True
                 if order_id or current_client_oid:
                     try:
                         response = self.exchange.modify_tpsl_order(
@@ -1885,6 +1923,8 @@ class MartinBot:
                                 self.state.protective_stop_order_id = new_order_id
                                 self.state.protective_stop_client_oid = new_client_oid
                                 self.state.protective_stop_price = self._safe_float(target['trigger_price'], 0.0)
+                            self._journal_update('order', response, 'protective_exit', reason,
+                                                 new_client_oid, target['trigger_price'], conditional=True)
                             self._save_runtime_state()
                             try:
                                 cancel_result = self.exchange.cancel_position_stop_loss(
@@ -1961,6 +2001,8 @@ class MartinBot:
                     self.state.protective_stop_order_id = new_order_id
                     self.state.protective_stop_client_oid = new_client_oid
                     self.state.protective_stop_price = self._safe_float(target['trigger_price'], 0.0)
+                self._journal_update('order', response, 'protective_exit', reason,
+                                     new_client_oid, target['trigger_price'], conditional=True)
                 self._save_runtime_state()
                 self._protective_stop_retry_after = 0.0
                 self._protective_stop_fail_streak = 0
@@ -2196,6 +2238,19 @@ class MartinBot:
             or initial.get('text')
             or ''
         ).strip()
+        # Gate price orders sometimes echo the origin "api". Only restore a local
+        # client ID for the exact acknowledged pending entry in this contract.
+        state = getattr(self, 'state', None)
+        if (client_oid == 'api' and state is not None and order_id
+                and row.get('type') == 'trigger' and row.get('reduceOnly') is False
+                and row.get('symbol') == self.symbol
+                and str(getattr(state, 'pending_entry_order_id', '') or '') == order_id
+                and self._is_bot_entry_client_oid(getattr(state, 'pending_entry_client_oid', ''))
+                and row.get('side') == {'long': 'buy', 'short': 'sell'}.get(state.position_side)
+                and self._safe_float(row.get('amount')) > 0
+                and math.isclose(self._safe_float(row['amount']), self._safe_float(state.pending_entry_amount),
+                                 rel_tol=1e-9)):
+            client_oid = state.pending_entry_client_oid
         return order_id, client_oid
 
     @staticmethod
@@ -2309,6 +2364,8 @@ class MartinBot:
         anchor_order_id = str(self.state.last_fill_order_id or '').strip()
         accounted_amount = self._safe_float(self.state.last_fill_amount, 0.0)
         with self.state_lock:
+            self.state.cycle_first_order_id = ''
+            self.state.cycle_first_client_oid = ''
             self.state.last_fill_price = 0.0
             self.state.last_fill_time = ''
             self.state.last_fill_order_id = ''
@@ -2347,6 +2404,7 @@ class MartinBot:
             return
         changed = False
         with self.state_lock:
+            self._journal_update('link_trigger_child', parent_id, child_id)
             if str(self.state.pending_entry_order_id or '').strip() == parent_id:
                 self.state.pending_entry_order_id = child_id
                 changed = True
@@ -2417,6 +2475,10 @@ class MartinBot:
             raise RuntimeError("client order lookup returned no server order id")
         if recovered_client_oid and recovered_client_oid != expected_client_oid:
             raise RuntimeError("client order lookup returned a different client id")
+        intent = getattr(getattr(self, 'state', None), 'entry_submission', None) or {}
+        if (intent.get('conditional') and intent.get('client_oid') == expected_client_oid
+                and recovered_client_oid == expected_client_oid and order.get('triggerOrderId') == order_id):
+            self._journal_update('order', order, 'add_entry', '加仓', expected_client_oid, conditional=True)
         return execution_order_id or order_id
 
     def _authoritative_entry_order_ownership(
@@ -3515,6 +3577,9 @@ class MartinBot:
                 if latest_open_orders is None:
                     print(f"🛑 第{layer_num}层下单前无法复核挂单列表，拒绝下单")
                     return False
+                if not disaster_stop.has_cover(self, active_position, latest_open_orders):
+                    print("🛑 第三方交易所尚未确认当前持仓的硬止损，暂缓加仓")
+                    return False
                 active_entry_orders = [
                     order
                     for order in latest_open_orders
@@ -3531,19 +3596,19 @@ class MartinBot:
                         plan['order_side'],
                         plan['amount'],
                         plan['execute_price'],
-                        f"第{layer_num}层",
+                        f"第{layer_num}层", intent_layer=layer_num,
                     )
                     if order_response is None:
                         return False
                     print(f"✅ 第{layer_num}层加仓单已直接挂出")
                 else:
-                    order_response = self._create_trigger_order_idempotent(
-                        plan['order_side'],
-                        plan['amount'],
-                        plan['trigger_price'],
-                        price=plan['execute_price'],
-                        trigger_type=self.layer_trigger_type,
-                        order_type='limit',
+                    order_response = self._send_planned_entry(
+                        layer_num, plan['order_side'], plan['amount'], plan['execute_price'], 0.0,
+                        lambda oid: self._create_trigger_order_idempotent(
+                            plan['order_side'], plan['amount'], plan['trigger_price'],
+                            price=plan['execute_price'], trigger_type=self.layer_trigger_type,
+                            order_type='limit', params={'clientOrderId': oid},
+                        ), conditional=True,
                     )
                     print(f"✅ 第{layer_num}层条件加仓单已挂出")
                 order_id, client_oid = self._entry_order_identity(order_response)
@@ -4815,8 +4880,11 @@ class MartinBot:
                 pending_entry_amount=raw.get('pending_entry_amount', 0.0),
                 pending_entry_order_id=raw.get('pending_entry_order_id', ""),
                 pending_entry_client_oid=raw.get('pending_entry_client_oid', ""),
+                entry_submission=raw.get('entry_submission'),
                 last_fill_price=raw.get('last_fill_price', 0.0),
                 last_fill_time=raw.get('last_fill_time', ""),
+                cycle_first_order_id=str(raw.get('cycle_first_order_id') or ''),
+                cycle_first_client_oid=str(raw.get('cycle_first_client_oid') or ''),
                 last_fill_order_id=raw.get('last_fill_order_id', ""),
                 last_fill_amount=raw.get('last_fill_amount', 0.0),
                 last_fill_price_source=raw.get('last_fill_price_source', ""),
@@ -4829,6 +4897,8 @@ class MartinBot:
                     'zero_fill_canceled_entry_order_id',
                     "",
                 ),
+                server_stop_intents=dict(raw.get('server_stop_intents') or {}),
+                server_stop_receipts=dict(raw.get('server_stop_receipts') or {}),
                 protective_stop_active=raw.get('protective_stop_active', False),
                 protective_stop_order_id=raw.get('protective_stop_order_id', ""),
                 protective_stop_client_oid=raw.get('protective_stop_client_oid', ""),
@@ -4876,6 +4946,8 @@ class MartinBot:
 
     def _reset_state(self):
         with self.action_lock:
+            if getattr(self.state, 'server_stop_intents', None):
+                return False  # Only the confirmed-flat reconciliation can retire these intents.
             if not self._clear_protective_stop(remote=True, force_all=True):
                 if (
                     self.state.protective_stop_active
@@ -4893,7 +4965,7 @@ class MartinBot:
                     print("🛑 插针预挂单尚未确认撤销，保留运行态并拒绝重置为 IDLE")
                     return False
             with self.state_lock:
-                self.state = RuntimeState(symbol=self.symbol)
+                self.state = RuntimeState(symbol=self.symbol, entry_submission=self.state.entry_submission)
                 self._last_risk_log_profit_pct = 0.0
                 self._risk_context = None
                 self._risk_context_at = 0.0
@@ -4912,8 +4984,27 @@ class MartinBot:
             or self.state.pending_layer > 1
         )
 
+    def _suspend_unprotected_adds(self):
+        with self.action_lock:
+            orders = self.fetch_open_orders()
+            if orders is not None:
+                entries = [r for r in orders if not r.get('reduceOnly') and self._is_owned_entry_order(r)]
+                if entries:
+                    self._cancel_entry_orders(entries)
+
+    def _is_exit_protection(self, row):
+        order_id, client = self._entry_order_identity(row)
+        if disaster_stop.owned_server_stop(self, row) or client.startswith(('t-martin-hs-', 't-martin-ps-')):
+            return True
+        known_ids = {getattr(self.state, 'protective_stop_order_id', ''), getattr(self.state, 'wick_prearm_order_id', '')}
+        known_clients = {getattr(self.state, 'protective_stop_client_oid', ''), getattr(self.state, 'wick_prearm_client_oid', '')}
+        return bool((order_id and order_id in known_ids) or (client not in {'', 'api'} and client in known_clients)
+                    or (row.get('reduceOnly') and str(row.get('type') or '').lower() == 'trigger'))
+
     def _is_owned_exit_order(self, order: Optional[Dict[str, Any]]) -> bool:
         """Return whether an open exit/entry order may be canceled by this bot."""
+        if order and disaster_stop.tracked_server_id(self, order):
+            return disaster_stop.owned_server_stop(self, order)
         if self._is_owned_entry_order(order):
             return True
         order_id, client_oid = self._entry_order_identity(order)
@@ -4923,7 +5014,7 @@ class MartinBot:
         ):
             return True
         if (
-            client_oid
+            client_oid not in {'', 'api'}
             and client_oid == str(self.state.protective_stop_client_oid or '').strip()
         ):
             return True
@@ -4933,7 +5024,7 @@ class MartinBot:
         ):
             return True
         if (
-            client_oid
+            client_oid not in {'', 'api'}
             and client_oid == str(self.state.wick_prearm_client_oid or '').strip()
         ):
             return True
@@ -4973,7 +5064,7 @@ class MartinBot:
         target_clients = {
             self._entry_order_identity(order)[1]
             for order in targets
-            if self._entry_order_identity(order)[1]
+            if self._entry_order_identity(order)[1] not in {'', 'api'}
         }
         if not target_ids and not target_clients:
             return False
@@ -5004,6 +5095,7 @@ class MartinBot:
             if not open_orders:
                 orders_cleared = True
                 break
+            disaster_stop.remember_open_intents(self, open_orders)
             foreign_orders = [
                 order for order in open_orders
                 if not self._is_owned_exit_order(order)
@@ -5012,6 +5104,14 @@ class MartinBot:
                 order for order in open_orders
                 if self._is_owned_exit_order(order)
             ]
+            if any(self._is_exit_protection(r) for r in owned_orders):
+                entries = [r for r in owned_orders if not self._is_exit_protection(r)]
+                if entries and not self._cancel_owned_open_orders(entries):
+                    return False
+                if not self._wait_for_position_close(0.0, timeout_sec=1.0):
+                    print("🛑 仓位尚未确认清零，保留交易所保护单")
+                    return False
+                owned_orders = [r for r in owned_orders if self._is_exit_protection(r)]
             if owned_orders and not self._cancel_owned_open_orders(owned_orders):
                 print(f"🛑 {prefix}机器人自有挂单未确认撤销，保留运行态")
                 self._write_live_snapshot(force=True, include_market=True)
@@ -5024,7 +5124,7 @@ class MartinBot:
                 self._write_live_snapshot(force=True, include_market=True)
                 return False
             time.sleep(0.2)
-            print(f"⚠️ {prefix}全平后仍有 {len(open_orders)} 个挂单残留，第 {attempt} 次重试撤单")
+            print(f"ℹ️ {prefix}已请求撤销 {len(open_orders)} 个自有挂单，等待复核（第 {attempt} 轮）")
 
         if not orders_cleared:
             print(f"🛑 {prefix}挂单未确认清空，保留运行态与订单身份，禁止重置为 IDLE")
@@ -5036,6 +5136,10 @@ class MartinBot:
             self._write_live_snapshot(force=True, include_market=True)
             return False
 
+        if not disaster_stop.flat_intents_settled(self):
+            print("🛑 有结果不明的 Gate 止损委托，保留运行态等待确认")
+            return False
+
         # 记录本轮结束时间/方向，同方向重入冷却用（必须在 _reset_state 之前取 position_side）
         # 首仓挂单未成交即因信号失效撤单时，未产生真实持仓周期，不记破位记忆与重入冷却
         is_unfilled_cancel = (
@@ -5044,8 +5148,9 @@ class MartinBot:
             and self._safe_float(getattr(self.state, 'last_fill_price', 0.0), 0.0) <= 0
         )
         if not is_unfilled_cancel:
-            self._maybe_record_break_memory()
             self._record_cycle_end()
+            if getattr(self, '_last_cycle_exit_price', 0.0) > 0 and self._last_cycle_side == self.state.position_side:
+                self._maybe_record_break_memory(self._last_cycle_exit_price)
 
         self._structure_tp_last_active = False
         if self._reset_state() is False:
@@ -5204,6 +5309,19 @@ class MartinBot:
             )
         return normalized
 
+    def _journal_update(self, operation, *args, **kwargs):
+        journal = getattr(self, '_fill_journal', None)
+        if journal is None:
+            return
+        try:
+            getattr(journal, operation)(*args, **kwargs)
+        except Exception as exc:
+            # Telemetry failures must not change the outcome of an accepted order.
+            now = time.monotonic()
+            if now - getattr(self, '_last_journal_warning', -60.0) >= 60:
+                self._last_journal_warning = now
+                print(f"⚠️ 成交归因写入失败 ({operation}): {type(exc).__name__}")
+
     def _snapshot_recent_trades(self) -> List[Dict[str, Any]]:
         raw_trades = self.exchange.fetch_my_trades(self.symbol, limit=60)
         ordered = sorted(raw_trades, key=lambda item: self._safe_float(item.get('timestamp', 0)))
@@ -5234,6 +5352,7 @@ class MartinBot:
                     ),
                 }
             )
+        self._journal_update('capture', trades, ordered)
         return trades
 
     def _snapshot_ledger(self) -> List[Dict[str, Any]]:
@@ -5538,6 +5657,9 @@ class MartinBot:
             return None
 
     def _is_insufficient_balance_error(self, error: Exception) -> bool:
+        import ccxt
+        if isinstance(error, ccxt.BaseError):
+            return insufficient_funds_rejection(error)
         message = str(error).lower()
         keywords = [
             "insufficient",
@@ -5609,6 +5731,8 @@ class MartinBot:
         normalized = dict(response) if isinstance(response, dict) else {'raw': response}
         normalized.setdefault('clientOrderId', client_oid)
         normalized.setdefault('amount', amount)
+        if order_params.get('reduceOnly') and getattr(self, '_active_exit_reason', None):
+            self._journal_update('order', normalized, 'exit', self._active_exit_reason, client_oid)
         return normalized
 
     def _create_trigger_order_idempotent(
@@ -5652,19 +5776,27 @@ class MartinBot:
         entry_price: float,
         label: str,
         order_type: str = 'limit',
+        intent_layer: Optional[int] = None,
+        intent_equity: float = 0.0,
     ) -> Optional[Dict[str, Any]]:
         with self.action_lock:
             if self._exit_in_progress.is_set():
                 print(f"⚠️ {label} 下单前检测到平仓流程进行中，跳过本次挂单")
                 return None
-            try:
-                create_price = entry_price if order_type == 'limit' else None
-                return self._create_order_idempotent(
-                    order_type,
-                    order_side,
-                    amount,
-                    create_price,
+            create_price = entry_price if order_type == 'limit' else None
+
+            def submit(size):
+                if intent_layer is None:
+                    return self._create_order_idempotent(order_type, order_side, size, create_price)
+                return self._send_planned_entry(
+                    intent_layer, order_side, size, create_price or 0.0, intent_equity,
+                    lambda oid: self._create_order_idempotent(
+                        order_type, order_side, size, create_price, {'clientOrderId': oid}
+                    ),
                 )
+
+            try:
+                return submit(amount)
             except Exception as e:
                 if order_type == 'limit' and self._is_insufficient_balance_error(e):
                     retry_amount = self._calculate_retry_amount(amount, entry_price)
@@ -5673,12 +5805,7 @@ class MartinBot:
                             f"⚠️ {label} 下单时可用保证金不足，自动缩量重试: "
                             f"{amount:.6f} -> {retry_amount:.6f}"
                         )
-                        return self._create_order_idempotent(
-                            'limit',
-                            order_side,
-                            retry_amount,
-                            entry_price,
-                        )
+                        return submit(retry_amount)
                 raise
 
     def _has_pending_entry_order(
@@ -5854,6 +5981,8 @@ class MartinBot:
                     f"exchange.position_side={exchange_side}，已以交易所为准修正"
                 )
                 self.state.position_side = exchange_side
+                self.state.cycle_first_order_id = ''
+                self.state.cycle_first_client_oid = ''
                 # 方向变化代表旧策略周期身份已失效。旧 layer/pending_layer 绝不能
                 # 带入新方向，否则会用旧方向的待成交层级错误晋层。
                 self.state.layer = 0
@@ -5986,7 +6115,9 @@ class MartinBot:
                     print("✅ 市价平仓完成（回退）")
                     return response
 
+                quote_started = time.monotonic()
                 ticker = self.exchange.fetch_ticker(self.symbol) or {}
+                fee_quote = ticker
                 if prefer_maker and bool(getattr(self, 'exit_maker_first_enabled', True)):
                     bid_px = self._safe_float(ticker.get('bid', 0), 0.0)
                     ask_px = self._safe_float(ticker.get('ask', 0), 0.0)
@@ -6031,15 +6162,18 @@ class MartinBot:
                                     print("🛑 Maker 平仓单终态不明确，不盲目追加平仓单")
                                     return maker_resp
                                 if maker_rem <= 0:
-                                    self._last_exit_fill_price = maker_price
-                                    self._last_exit_fill_ts = time.time()
                                     print("✅ Maker 优先平仓已全部成交，省去 Taker 手续费")
                                     return maker_resp
                                 contracts = maker_rem
-                                ticker = self.exchange.fetch_ticker(self.symbol) or ticker
                                 print(f"ℹ️ Maker 平仓未完全成交，剩余 {contracts} 回退 Taker 限价平仓")
                         except Exception as maker_exc:
                             print(f"ℹ️ Maker Post-Only 挂单未接受({maker_exc})，直接回退 Taker 限价平仓")
+                        quote_started = time.monotonic()
+                        try:
+                            fee_quote = self.exchange.fetch_ticker(self.symbol) or {}
+                        except Exception:
+                            fee_quote = {}
+                        ticker = fee_quote or ticker
 
                 # 滑点保护：做空买入平仓用 ask 方向偏移，做多卖出平仓用 bid 方向偏移
                 slippage_pct = self._safe_float(
@@ -6054,6 +6188,11 @@ class MartinBot:
                     base_price = self._safe_float(ticker.get('bid', current_price), current_price)
                     limit_price = base_price * (1 - slippage_pct)
 
+                if time.monotonic() - quote_started <= 5.0:
+                    bounded_price = trailing_limit(self, position, fee_quote, limit_price)
+                    if bounded_price != limit_price:
+                        print(f"普通回撤平仓：费后保本限价 {bounded_price}，滑点限价 {limit_price:.2f}")
+                        limit_price = bounded_price
                 print(f"\n--- 限价平仓 {contracts} | 当前价={current_price:.2f} | 限价={limit_price:.2f} | 滑点={slippage_pct*100:.2f}% ---")
                 response = self._create_order_idempotent(
                     'limit',
@@ -6091,8 +6230,6 @@ class MartinBot:
                         print(f"✅ 市价补单完成: {supplement}")
                 else:
                     print("✅ 限价平仓已完成，无需市价补单")
-                self._last_exit_fill_price = self._safe_float(base_price, current_price)
-                self._last_exit_fill_ts = time.time()
                 return response
             except Exception as e:
                 print(f"❌ 平仓失败: {e}")
@@ -6203,6 +6340,7 @@ class MartinBot:
                 return False
 
             self._exit_in_progress.set()
+            self._active_exit_reason = reason
             try:
                 pending_maker = bool(getattr(self, '_pending_exit_prefer_maker', False))
                 self._pending_exit_prefer_maker = False
@@ -6212,8 +6350,7 @@ class MartinBot:
                     else (pending_maker or ('超时保本撤退' in str(reason or '')))
                 )
                 print(f"🎯 {reason}")
-                self._clear_protective_stop(remote=True, force_all=True)
-                self._clear_wick_prearm(remote=True, force_all=True)
+                # Existing exchange stops stay live until the residual position is confirmed flat.
                 open_orders = self.fetch_open_orders()
                 if open_orders is None:
                     print("🛑 平仓前无法读取挂单，拒绝全撤并进入隔离")
@@ -6221,7 +6358,7 @@ class MartinBot:
                     return False
                 owned_orders = [
                     order for order in open_orders
-                    if self._is_owned_exit_order(order)
+                    if self._is_owned_exit_order(order) and not self._is_exit_protection(order)
                 ]
                 foreign_orders = [
                     order for order in open_orders
@@ -6278,6 +6415,7 @@ class MartinBot:
                     self._write_live_snapshot(force=True, include_market=True)
                 return closed
             finally:
+                self._active_exit_reason = None
                 self._exit_in_progress.clear()
 
     # =========================================================
@@ -7168,16 +7306,19 @@ class MartinBot:
             payload: Dict[str, Any] = {
                 'last_cycle_end_ts': self._safe_float(getattr(self, '_last_cycle_end_ts', 0.0), 0.0),
                 'last_cycle_side': str(getattr(self, '_last_cycle_side', '') or '').lower(),
-                'last_cycle_exit_price': self._safe_float(getattr(self, '_last_cycle_exit_price', 0.0), 0.0),
+                **gate_anchor_fields(
+                    getattr(self, '_fill_journal', None), getattr(self, '_last_cycle_side', None),
+                    getattr(self, '_last_cycle_exit_price', 0.0), getattr(self, '_last_cycle_exit_evidence', None),
+                ),
             }
             memory = getattr(self, '_break_memory', None)
             if isinstance(memory, dict) and memory.get('side') in ('long', 'short'):
                 payload['break_memory'] = memory
-            self.entry_gate_state_file.write_text(json.dumps(payload), encoding='utf-8')
+            self._save_json(self.entry_gate_state_file, payload)
         except Exception as exc:
             print(f"⚠️ 写入入场闸门状态失败（不影响交易，仅重启后失效）: {exc}")
 
-    def _maybe_record_break_memory(self) -> None:
+    def _maybe_record_break_memory(self, price: float) -> None:
         """全平时若价格贴近关键结构位，记破位记忆。
 
         必须在 _reset_state 之前调用（依赖 position_side）。
@@ -7195,7 +7336,6 @@ class MartinBot:
             if not sr:
                 return
             atr = self._safe_float(sr.get('atr'), 0.0)
-            price = self._resolve_fresh_exit_price(sr)
             if atr <= 0 or price <= 0:
                 return
             zone = atr * self._safe_float(
@@ -7359,9 +7499,9 @@ class MartinBot:
                 self._last_cycle_end_ts = ts
             if side in ('long', 'short'):
                 self._last_cycle_side = side
-            exit_price = self._safe_float(data.get('last_cycle_exit_price'), 0.0)
-            if exit_price > 0:
-                self._last_cycle_exit_price = exit_price
+            anchor = restore_gate_anchor(getattr(self, '_fill_journal', None), data)
+            self._last_cycle_exit_price = anchor['last_cycle_exit_price']
+            self._last_cycle_exit_evidence = anchor['last_cycle_exit_evidence']
             memory = data.get('break_memory')
             if isinstance(memory, dict) and memory.get('side') in ('long', 'short'):
                 level = self._safe_float(memory.get('level'), 0.0)
@@ -7375,56 +7515,71 @@ class MartinBot:
                         'atr': self._safe_float(memory.get('atr'), 0.0),
                         'recorded_ts': recorded_ts,
                     }
+            if ('exit_anchor_version' not in data
+                    or data.get('last_cycle_exit_evidence') != anchor['last_cycle_exit_evidence']
+                    or data.get('last_cycle_exit_price') != anchor['last_cycle_exit_price']):
+                # Preserve other persisted gate metadata while migrating the price evidence.
+                self._save_json(self.entry_gate_state_file, {**data, **anchor})
         except Exception as exc:
             print(f"⚠️ 读取入场闸门状态失败（忽略，冷却期从零开始）: {exc}")
 
-    def _resolve_fresh_exit_price(self, sr: Optional[Dict[str, Any]] = None) -> float:
-        recent_fill = self._safe_float(getattr(self, '_last_exit_fill_price', 0.0), 0.0)
-        recent_ts = self._safe_float(getattr(self, '_last_exit_fill_ts', 0.0), 0.0)
-        if recent_fill > 0 and recent_ts > 0 and (time.time() - recent_ts) <= 60.0:
-            return recent_fill
-        ws_fn = getattr(self, '_live_price_from_ws', None)
-        if callable(ws_fn):
-            ws_px = self._safe_float(ws_fn(None, allow_rest=False), 0.0)
-            if ws_px > 0:
-                return ws_px
-        if '_structure_tp_sr' not in getattr(self, '__dict__', {}):
-            ex = getattr(self, 'exchange', None)
-            if ex is not None and callable(getattr(ex, 'fetch_ticker', None)):
-                try:
-                    ticker = ex.fetch_ticker(self.symbol) or {}
-                    t_px = self._safe_float(ticker.get('last'), 0.0)
-                    if t_px > 0:
-                        return t_px
-                except Exception:
-                    pass
-        sr_px = self._safe_float((sr or {}).get('current_price'), 0.0)
-        if sr_px > 0:
-            return sr_px
-        if getattr(self, 'exchange', None) is not None and callable(getattr(self.exchange, 'fetch_ticker', None)):
-            try:
-                ticker = self.exchange.fetch_ticker(self.symbol) or {}
-                t_px = self._safe_float(ticker.get('last'), 0.0)
-                if t_px > 0:
-                    return t_px
-            except Exception:
-                pass
-        return self._safe_float(getattr(self.state, 'last_fill_price', 0.0), 0.0)
-
     def _record_cycle_end(self) -> None:
-        """记录一轮结束的时间、方向与离场价，供同方向重入冷却与波段空间重置使用。"""
+        """Called after confirmed flat. A limit, quote or last tick is not a fill."""
         side = str(getattr(self.state, 'position_side', '') or '').lower()
         if side not in ('long', 'short'):
             return
-        self._last_cycle_end_ts = time.time()
-        self._last_cycle_side = side
-        sr_now: Dict[str, Any] = {}
-        try:
-            sr_now = self._structure_tp_sr() or {}
-        except Exception:
-            sr_now = {}
-        self._last_cycle_exit_price = self._resolve_fresh_exit_price(sr_now)
-        self._persist_entry_gate_state()
+        first_id = str(getattr(self.state, 'cycle_first_order_id', '') or '')
+        journal = getattr(self, '_fill_journal', None)
+        first = 'order:' + first_id if first_id else ''
+        end = time.time()
+        old = getattr(self, '_last_cycle_exit_evidence', None) or {}
+        if first and old.get('first_order') == first and old.get('side') == side:
+            # A retry after a failed reset must not restart the cooldown.
+            end = getattr(self, '_last_cycle_end_ts', 0.0) or end
+        evidence = None
+        if first and journal is not None:
+            evidence = dict(status='pending', first_order=first, side=side)
+            try:
+                self._snapshot_recent_trades()
+            except Exception as exc:
+                print(f"成交同步稍后重试: {type(exc).__name__}")
+            try:
+                fills = journal.verified_cycle_exit(first, side)
+                if not fills and getattr(self.state, 'server_stop_receipts', None):
+                    disaster_stop.journal_finished_receipts(self)
+                    fills = journal.verified_cycle_exit(first, side)
+                if fills:
+                    evidence = fills
+            except Exception as exc:
+                print(f"本轮离场均价待核验: {type(exc).__name__}")
+        anchor = gate_anchor_fields(journal, side, (evidence or {}).get('price', 0), evidence)
+        with getattr(self, 'state_lock', contextlib.nullcontext()):
+            self._last_cycle_end_ts = end
+            self._last_cycle_side = side
+            self._last_cycle_exit_evidence = anchor['last_cycle_exit_evidence']
+            self._last_cycle_exit_price = anchor['last_cycle_exit_price']
+            self._next_exit_evidence_check = 0.0
+            self._persist_entry_gate_state()
+
+    def _retry_pending_exit_anchor(self):
+        evidence = getattr(self, '_last_cycle_exit_evidence', None)
+        if not evidence or evidence.get('status') != 'pending':
+            return
+        now = time.monotonic()
+        if now < getattr(self, '_next_exit_evidence_check', 0.0):
+            return
+        self._next_exit_evidence_check = now + 6.0
+        side = evidence['side']
+        journal = getattr(self, '_fill_journal', None)
+        saved = gate_anchor_fields(journal, side, 0, evidence)
+        anchor = restore_gate_anchor(journal, dict(saved, last_cycle_side=side))
+        if anchor['last_cycle_exit_evidence']['status'] != 'verified':
+            return
+        with getattr(self, 'state_lock', contextlib.nullcontext()):
+            if getattr(self, '_last_cycle_exit_evidence', None) == evidence:
+                self._last_cycle_exit_evidence = anchor['last_cycle_exit_evidence']
+                self._last_cycle_exit_price = anchor['last_cycle_exit_price']
+                self._persist_entry_gate_state()
 
     def _wave_reset_gate_check(
         self,
@@ -7432,6 +7587,7 @@ class MartinBot:
         trend_context: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         """同向波段空间重置校验：上一轮止盈离场后，再次同向首仓需满足均线回踩重置或健康破位。"""
+        self._retry_pending_exit_anchor()
         info: Dict[str, Any] = {
             'enabled': bool(getattr(self, 'wave_reset_enabled', False)),
             'blocked': False,
@@ -8789,6 +8945,8 @@ class MartinBot:
 
         live_price = self._live_price_from_ws(None, allow_rest=False)
         position = self._realtime_position_snapshot()
+        if position is self._POSITION_API_ERROR:
+            return
         if not position:
             if live_price <= 0:
                 return
@@ -8909,6 +9067,7 @@ class MartinBot:
             self._execute_exit_pipeline("WS ATR止盈触发，执行总平仓", position)
 
     def check_trailing_tp(self, position):
+        self._poll_exit_reason = None
         try:
             contracts = self._safe_float(position.get('contracts', 0))
             if contracts <= 0:
@@ -8929,6 +9088,7 @@ class MartinBot:
                     f"🔴 止损触发: 亏损 {current_profit_pct*100:.2f}% "
                     f"< -{self.max_loss_pct*100:.2f}%"
                 )
+                self._poll_exit_reason = "轮询硬止损"
                 return True
 
             # 更新最高浮盈
@@ -8962,6 +9122,7 @@ class MartinBot:
             if best_profit_pct is None:
                 self._maybe_arm_pre_tp_breakeven(position, current_profit_pct, source="轮询")
                 if self._check_layer1_stale_escape(position, current_profit_pct, context):
+                    self._poll_exit_reason = "轮询首仓超时退出"
                     return True
                 print(
                     f"⏳ 等待激活: 当前收益 {current_profit_pct*100:.2f}% "
@@ -9024,6 +9185,7 @@ class MartinBot:
                         f"🔴 回撤保护触发: 回撤 {drawdown*100:.2f}% "
                         f">= {max_drawdown*100:.2f}%（当前收益 {current_profit_pct*100:.2f}%）"
                     )
+                    self._poll_exit_reason = "轮询回撤保护"
                     return True
 
             if context is None:
@@ -9037,6 +9199,7 @@ class MartinBot:
             print(f"📊 {context['trail_desc']}, 当前价={current_price:.2f}")
             if should_close:
                 print(f"🎯 ATR止盈触发: {context['trail_desc']}")
+                self._poll_exit_reason = "轮询 ATR 止盈"
                 return True
 
             return False
@@ -9055,8 +9218,6 @@ class MartinBot:
         short -> 最近阻力位
         """
         print(f"\n--- 部署 [{trade_side}] 首仓 ---")
-        self._last_exit_fill_price = 0.0
-        self._last_exit_fill_ts = 0.0
 
         if self._exit_in_progress.is_set():
             print("⚠️ 当前正在执行平仓流程，跳过首仓挂单")
@@ -9192,12 +9353,16 @@ class MartinBot:
                     print("⚠️ 首仓最终提交前无法确认空挂单状态，拒绝重复开仓")
                     return False
 
+                if getattr(self.state, 'server_stop_intents', None):
+                    self._finalize_full_exit(reason="首仓前核对上轮止损委托")
+                    return False
+
                 order_response = self._submit_entry_order(
                     order_side,
                     amount,
                     entry_price,
                     "首仓",
-                    order_type=entry_type,
+                    order_type=entry_type, intent_layer=1, intent_equity=equity,
                 )
                 if order_response is None:
                     return False
@@ -9660,6 +9825,7 @@ class MartinBot:
         return self._resolve_missing_pending_entry_order(position=None)
 
     def sync_state_with_exchange(self):
+        self._recover_entry_submission()
         position_ok, position = self._fetch_active_position()
         if not position_ok:
             print("⚠️ 持仓状态获取失败，保持当前运行态，稍后重试")
@@ -10056,6 +10222,9 @@ class MartinBot:
                     self._safe_float(first_order.get('amount', 0.0), 0.0)
                 )
                 order_id, client_oid = self._entry_order_identity(first_order)
+                if getattr(self.state, 'cycle_first_order_id', '') != order_id:
+                    self.state.cycle_first_order_id = ''
+                    self.state.cycle_first_client_oid = ''
                 self.state.pending_entry_order_id = order_id
                 self.state.pending_entry_client_oid = client_oid
                 self.state.zero_fill_canceled_entry_order_id = ''
@@ -10077,6 +10246,7 @@ class MartinBot:
             else:
                 has_strategy_cycle = bool(
                     self.state.bot_state == 'IN_STRATEGY'
+                    or getattr(self.state, 'server_stop_intents', None)
                     or self.state.last_known_contracts > 0
                     or self.state.layer > 0
                     or self.state.initial_balance > 0
@@ -10130,7 +10300,11 @@ class MartinBot:
         self._bootstrap_exchange()
         _, startup_position = self.enforce_exchange_position_sync(reason="启动阶段")
         print(f"🧭 启动阶段: {self._current_phase(startup_position)}")
-        self._reconcile_startup_entry_orders()
+        startup_cover = disaster_stop.reconcile_hard(self, startup_position) if startup_position else 'covered'
+        if startup_cover == 'breached':
+            self._execute_exit_pipeline("启动时已越过硬止损", startup_position)
+        elif startup_cover == 'covered':
+            self._reconcile_startup_entry_orders()
         self._set_runtime_flag('last_phase', self.state.phase)
         self._start_ws_risk_monitor()
         self._write_live_snapshot(force=True, include_market=True)
@@ -10150,6 +10324,18 @@ class MartinBot:
                         print("⏳ 平仓流程执行中，等待交易所状态同步")
                         time.sleep(min(self.loop_interval, 2))
                         continue
+
+                    hard_cover = disaster_stop.reconcile_hard(self, position) if position else 'covered'
+                    if hard_cover == 'breached':
+                        self._execute_exit_pipeline("Gate 标记价格已越过硬止损线", position)
+                        time.sleep(self.loop_interval)
+                        continue
+
+                    if getattr(self.state, 'entry_submission', None):
+                        self._recover_entry_submission(periodic=True)
+                        if not self.state.entry_submission:
+                            self.sync_state_with_exchange()
+                            continue
 
                     # ====================================
                     # IDLE
@@ -10193,7 +10379,8 @@ class MartinBot:
 
                             # 止盈止损
                             if self.check_trailing_tp(position):
-                                self._execute_exit_pipeline("轮询止盈/止损触发，执行总平仓", position)
+                                reason = getattr(self, "_poll_exit_reason", None) or "轮询止盈/止损触发"
+                                self._execute_exit_pipeline(f"{reason}，执行总平仓", position)
                                 time.sleep(self.loop_interval)
                                 continue
 
@@ -10308,6 +10495,12 @@ class MartinBot:
 
                             if self._exit_in_progress.is_set():
                                 time.sleep(min(self.loop_interval, 2))
+                                continue
+
+                            if hard_cover != 'covered':
+                                # Keep the software exit checks above active while remote cover is unknown.
+                                self._suspend_unprotected_adds()
+                                time.sleep(self.loop_interval)
                                 continue
 
                             # 只补下一层，不一次性全挂
@@ -10540,6 +10733,7 @@ class MartinBot:
                                     continue
                                 if (
                                     self.state.bot_state == 'IN_STRATEGY'
+                                    or getattr(self.state, 'server_stop_intents', None)
                                     or self.state.layer > 0
                                     or self.state.initial_balance > 0
                                 ):

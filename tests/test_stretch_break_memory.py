@@ -256,7 +256,7 @@ class TestBreakMemoryRecordAndPersist(unittest.TestCase):
         }
 
     def test_record_near_support(self):
-        self.bot._maybe_record_break_memory()
+        self.bot._maybe_record_break_memory(self.bot._structure_tp_sr()["current_price"])
         mem = self.bot._break_memory
         self.assertIsNotNone(mem)
         self.assertEqual(mem['side'], 'short')
@@ -271,7 +271,7 @@ class TestBreakMemoryRecordAndPersist(unittest.TestCase):
             'support': [79218.0],
             'resistance': [80700.0],
         }
-        self.bot._maybe_record_break_memory()
+        self.bot._maybe_record_break_memory(self.bot._structure_tp_sr()["current_price"])
         self.assertIsNone(self.bot._break_memory)
 
     def test_record_long_near_resistance(self):
@@ -282,7 +282,7 @@ class TestBreakMemoryRecordAndPersist(unittest.TestCase):
             'support': [79218.0],
             'resistance': [80700.0],
         }
-        self.bot._maybe_record_break_memory()
+        self.bot._maybe_record_break_memory(self.bot._structure_tp_sr()["current_price"])
         mem = self.bot._break_memory
         self.assertIsNotNone(mem)
         self.assertEqual(mem['side'], 'long')
@@ -290,11 +290,11 @@ class TestBreakMemoryRecordAndPersist(unittest.TestCase):
 
     def test_record_disabled_noop(self):
         self.bot.break_memory_enabled = False
-        self.bot._maybe_record_break_memory()
+        self.bot._maybe_record_break_memory(self.bot._structure_tp_sr()["current_price"])
         self.assertIsNone(self.bot._break_memory)
 
     def test_record_survives_reload(self):
-        self.bot._maybe_record_break_memory()
+        self.bot._maybe_record_break_memory(self.bot._structure_tp_sr()["current_price"])
         self.bot._last_cycle_end_ts = time.time()
         self.bot._last_cycle_side = 'short'
         fresh = make_bot(self.tmp.name)
@@ -311,7 +311,7 @@ class TestBreakMemoryRecordAndPersist(unittest.TestCase):
 
     def test_no_side_no_record(self):
         self.bot.state = _State('')
-        self.bot._maybe_record_break_memory()
+        self.bot._maybe_record_break_memory(self.bot._structure_tp_sr()["current_price"])
         self.assertIsNone(self.bot._break_memory)
 
 

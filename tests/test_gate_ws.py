@@ -5,12 +5,14 @@
 pong/sub 处理与重连状态标记。
 """
 
+import asyncio
 import importlib
 import sys
 import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -78,6 +80,82 @@ class TestParsing(unittest.TestCase):
         self.c._handle_raw_message("not json")
         self.c._handle_raw_message('{"channel":"futures.book","event":"update","result":{}}')
         self.assertIsNone(self.c.get_ticker("BTC_USDT"))
+
+
+class TestConnectionLifecycle(unittest.IsolatedAsyncioTestCase):
+    async def exercise_reconnect(self, failure):
+        client = make_client(wsReconnectDelay=0)
+        second_connected = asyncio.Event()
+
+        async def first_stream():
+            yield TICKER_UPDATE
+            if failure == "receive":
+                raise ConnectionError("receiver lost connection")
+            if failure == "ping":
+                await asyncio.Future()
+
+        async def second_stream():
+            second_connected.set()
+            await asyncio.Future()
+            yield TICKER_UPDATE
+
+        def connection(stream):
+            socket = mock.AsyncMock()
+            socket.__aiter__.side_effect = stream
+            cm = mock.MagicMock()
+            cm.__aenter__.return_value = socket
+            return cm
+
+        first, second = connection(first_stream), connection(second_stream)
+        original_ping_loop = client._ping_loop
+
+        async def ping_loop(socket):
+            if failure == "ping" and socket is first.__aenter__.return_value:
+                raise ConnectionError("heartbeat send failed")
+            await original_ping_loop(socket)
+
+        with mock.patch.object(client, "_ping_loop", side_effect=ping_loop), mock.patch.object(
+            gate_mod.websockets, "connect", side_effect=[first, second]
+        ) as connect:
+            worker = asyncio.create_task(client._connection_worker())
+            try:
+                await asyncio.wait_for(second_connected.wait(), timeout=2)
+                self.assertEqual(connect.call_count, 2)
+                self.assertEqual(client.snapshot()["public"]["reconnects"], 2)
+                self.assertFalse(client.is_fresh("public"))
+                self.assertIsNone(client.get_ticker(client.inst_id))
+                second.__aenter__.return_value.send.assert_awaited_once()
+            finally:
+                worker.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await worker
+            self.assertEqual(connect.call_count, 2)
+            self.assertFalse(client.snapshot()["public"]["connected"])
+
+    async def test_clean_peer_close_reconnects(self):
+        await self.exercise_reconnect("clean")
+
+    async def test_broken_receive_reconnects(self):
+        await self.exercise_reconnect("receive")
+
+    async def test_broken_heartbeat_reconnects_while_receive_waits(self):
+        await self.exercise_reconnect("ping")
+
+    async def test_normal_stop_does_not_reconnect(self):
+        client = make_client(wsReconnectDelay=0)
+
+        async def stream():
+            client._stop_event.set()
+            yield TICKER_UPDATE
+
+        socket = mock.AsyncMock()
+        socket.__aiter__.side_effect = stream
+        cm = mock.MagicMock()
+        cm.__aenter__.return_value = socket
+        with mock.patch.object(gate_mod.websockets, "connect", return_value=cm) as connect:
+            await asyncio.wait_for(client._connection_worker(), timeout=2)
+        connect.assert_called_once()
+        self.assertFalse(client.snapshot()["public"]["connected"])
 
 
 class TestFreshness(unittest.TestCase):
