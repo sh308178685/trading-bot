@@ -142,7 +142,7 @@ class TestBreakMemoryGate(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.bot = make_bot(self.tmp.name)
-        self.bot._sr_gate_closed_break_confirmed = lambda price, side: False
+        self.bot._sr_breakout_confirmation_timeframe = lambda price, side: ''
         self.bot._break_memory = {
             'side': 'short',
             'level': 79218.0,
@@ -160,12 +160,15 @@ class TestBreakMemoryGate(unittest.TestCase):
         self.assertIn('破位确认', result['reason'])
 
     def test_break_confirmed_allows_and_clears(self):
-        self.bot._sr_gate_closed_break_confirmed = lambda price, side: True
+        self.bot._sr_breakout_confirmation_timeframe = lambda price, side: '5m'
         result = self.bot._break_memory_gate_check(
             'short', TREND_DOWN_SHORT, {'current_price': 79100.0, 'atr': 300.0}
         )
         self.assertFalse(result['blocked'])
         self.assertIn('破位', result['reason'])
+        self.assertEqual(result['breakout_anchor'], {
+            'side': 'short', 'level': 79218.0, 'breakout_price': 79155.0, 'timeframe': '5m',
+        })
         self.assertIsNone(self.bot._break_memory)
 
     def test_price_rally_far_invalidates(self):
@@ -192,7 +195,7 @@ class TestBreakMemoryGate(unittest.TestCase):
         self.assertIsNone(self.bot._break_memory)
 
     def test_confirm_data_unavailable_blocks_conservatively(self):
-        self.bot._sr_gate_closed_break_confirmed = lambda price, side: None
+        self.bot._sr_breakout_confirmation_timeframe = lambda price, side: None
         result = self.bot._break_memory_gate_check(
             'short', TREND_DOWN_SHORT, {'current_price': 79300.0, 'atr': 300.0}
         )
@@ -226,7 +229,7 @@ class TestBreakMemoryGate(unittest.TestCase):
         self.assertTrue(result['blocked'])
 
     def test_simulate_does_not_mutate(self):
-        self.bot._sr_gate_closed_break_confirmed = lambda price, side: True
+        self.bot._sr_breakout_confirmation_timeframe = lambda price, side: '1h'
         result = self.bot._break_memory_gate_check(
             'short', TREND_DOWN_SHORT, {'current_price': 79100.0, 'atr': 300.0}, simulate=True
         )

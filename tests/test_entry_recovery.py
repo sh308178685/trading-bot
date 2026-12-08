@@ -23,6 +23,29 @@ class EntrySubmissionRecoveryTests(unittest.TestCase):
                 2, "buy", 0.1, 99.0, 0.0, create, conditional=conditional,
             )
 
+    def test_first_entry_recovers_its_own_breakout_anchor_after_restart(self):
+        anchor = dict(side="long", level=100, breakout_price=101, timeframe="1h")
+        create = mock.Mock(side_effect=ccxt.RequestTimeout("reply lost"))
+        with self.bot.action_lock, self.assertRaises(ccxt.RequestTimeout):
+            self.bot._send_planned_entry(1, "buy", .1, 102, 200, create, breakout_anchor=anchor)
+        self.bot.state = deepcopy(self.snapshots[0])
+        intent = self.bot.state.entry_submission
+        saved = intent["breakout_anchor"]
+        self.assertEqual(saved["armed_at_ms"], int(intent["created_at"] * 1000))
+        self.assertEqual(saved["cycle_client_oid"], intent["client_oid"])
+        self.assertNotIn("cycle_client_oid", anchor)
+        self.bot._resolve_order_id_from_client_oid = mock.Mock(return_value="recovered-first")
+        self.bot._recover_entry_submission()
+        self.assertEqual(self.snapshots[-1].cycle_breakout_anchor, saved)
+        self.assertEqual(self.bot.state.cycle_first_client_oid, saved["cycle_client_oid"])
+
+    def test_new_first_order_without_breakout_replaces_prior_cycle_anchor(self):
+        self.bot.state.cycle_breakout_anchor = {"cycle_client_oid": "old"}
+        with self.bot.action_lock:
+            self.bot._send_planned_entry(1, "sell", .1, 99, 200,
+                                         lambda oid: {"id": "new", "clientOrderId": oid})
+        self.assertIsNone(self.snapshots[-1].cycle_breakout_anchor)
+
     def _leave_pending(self, *, conditional=False):
         create = mock.Mock(side_effect=ccxt.RequestTimeout("POST outcome unknown"))
         with self.assertRaises(ccxt.RequestTimeout):

@@ -26,6 +26,7 @@ class EntrySubmissionMixin:
             if intent["layer"] == 1:
                 self.state.cycle_first_order_id = str(order_id)
                 self.state.cycle_first_client_oid = intent["client_oid"]
+                self.state.cycle_breakout_anchor = intent.get("breakout_anchor")
                 self.state.position_side = "long" if intent["side"] == "buy" else "short"
                 self.state.initial_balance = intent["equity"]
             self.state.entry_submission = None
@@ -97,7 +98,8 @@ class EntrySubmissionMixin:
                 self.state.entry_submission = intent
             raise
 
-    def _send_planned_entry(self, layer, side, amount, price, equity, create, *, conditional=False):
+    def _send_planned_entry(self, layer, side, amount, price, equity, create, *,
+                            conditional=False, breakout_anchor=None):
         # The caller holds action_lock from the final position check through persistence.
         if getattr(self.state, "entry_submission", None):
             self._recover_entry_submission(check_absence=False)
@@ -108,6 +110,9 @@ class EntrySubmissionMixin:
         intent = dict(layer=layer, side=side, amount=amount, price=price,
                       equity=equity, client_oid=client_oid, conditional=conditional,
                       created_at=time.time())
+        if layer == 1 and breakout_anchor is not None:
+            intent["breakout_anchor"] = dict(breakout_anchor, cycle_client_oid=client_oid,
+                                             armed_at_ms=int(intent["created_at"] * 1000))
         prepare = getattr(self.exchange, "prepare_submission", None)
         if callable(prepare):
             prepare(intent, conditional=conditional, symbol=self.symbol)

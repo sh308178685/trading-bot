@@ -69,7 +69,7 @@ from trading.entry_submission import EntrySubmissionMixin
 from trading.submission_outcome import insufficient_funds_rejection
 from trading.exit_limit import trailing_limit
 from trading.ledger import normalize_ledger_entry
-from trading import disaster_stop
+from trading import breakout_guard, disaster_stop
 from trading.fill_journal import FillJournal
 from trading.entry_gate_anchor import gate_anchor_fields, restore_gate_anchor
 
@@ -354,6 +354,7 @@ class RuntimeState:
     last_fill_time: str = ""
     cycle_first_order_id: str = ""
     cycle_first_client_oid: str = ""
+    cycle_breakout_anchor: Optional[dict] = None
     last_fill_order_id: str = ""
     last_fill_amount: float = 0.0
     last_fill_price_source: str = ""
@@ -2366,6 +2367,7 @@ class MartinBot(EntrySubmissionMixin):
         with self.state_lock:
             self.state.cycle_first_order_id = ''
             self.state.cycle_first_client_oid = ''
+            self.state.cycle_breakout_anchor = None
             self.state.last_fill_price = 0.0
             self.state.last_fill_time = ''
             self.state.last_fill_order_id = ''
@@ -3181,6 +3183,9 @@ class MartinBot(EntrySubmissionMixin):
             return min(entry_price, trigger_price)
         return max(entry_price, trigger_price)
 
+    def _breakout_add_blocked(self, position) -> bool:
+        return breakout_guard.add_blocked(self, position)
+
     def _build_add_order_plan(
         self,
         layer_num: int,
@@ -3590,6 +3595,8 @@ class MartinBot(EntrySubmissionMixin):
                         f"🛑 第{layer_num}层下单前又检测到 {len(active_entry_orders)} 个开仓挂单，"
                         "拒绝重复提交"
                     )
+                    return False
+                if self._breakout_add_blocked(active_position):
                     return False
                 if plan['trigger_price'] <= 0:
                     order_response = self._submit_entry_order(
@@ -4080,6 +4087,52 @@ class MartinBot(EntrySubmissionMixin):
             )
             return False
 
+    def _hold_breakout_adds(self, position, open_orders=None):
+        """Pause adds and cancel only the tracked add; a disappearing order still needs reconciliation."""
+        cycle_state = self.state
+        if not self._breakout_add_blocked(position):
+            return False
+        with self.action_lock:
+            if (self.state is not cycle_state or self._exit_in_progress.is_set()
+                    or self.state.position_side != position.get('side')):
+                return True
+            pending_id = self.state.pending_entry_order_id
+            pending_client = self.state.pending_entry_client_oid
+            if (self.state.pending_layer <= 1 or (not pending_id and not pending_client)
+                    or (pending_id and pending_id == self.state.cycle_first_order_id)
+                    or (pending_client and pending_client == self.state.cycle_first_client_oid)):
+                return True
+            orders = self.fetch_open_orders() if open_orders is None else open_orders
+            if orders is None:
+                return True
+            entry_side = 'buy' if position['side'] == 'long' else 'sell'
+            for order in orders:
+                order_id, client = self._entry_order_identity(order)
+                if (order_id != pending_id if pending_id else client != pending_client):
+                    continue
+                # An acknowledgment binds this ID to the add. An explicit contradictory
+                # client ID, ambiguous reduce-only flag or different contract cannot.
+                if (order_id
+                        and (not pending_client or not client or client == pending_client)
+                        and order_id != self.state.cycle_first_order_id
+                        and not (client and client == self.state.cycle_first_client_oid)
+                        and order.get('symbol') == self.symbol and order.get('side') == entry_side
+                        and order.get('reduceOnly') is False and self._is_owned_entry_order(order)
+                        and not self._is_exit_protection(order)):
+                    print(f"⏸ 突破条件待恢复，定向撤销第{self.state.pending_layer}层加仓余单 {order_id}")
+                    self._cancel_entry_orders([order])
+                return True
+            # An already filled part remains in the position. Capture its size change
+            # before allowing the existing zero-fill / terminal proof to clear tracking.
+            if math.isclose(self._safe_float(position.get('contracts')),
+                            self._safe_float(self.state.last_known_contracts), rel_tol=1e-9, abs_tol=1e-12):
+                outcome = self._resolve_missing_pending_entry_order(position)
+                if outcome in {'canceled_zero_fill', 'known_terminal'}:
+                    self._clear_pending_entry_tracking(
+                        clear_unresolved_order_id=self.state.pending_entry_order_id or self.state.unresolved_fill_order_id,
+                    )
+            return True
+
     def _retain_residual_fill_order(
         self,
         add_orders: List[Dict[str, Any]],
@@ -4156,6 +4209,8 @@ class MartinBot(EntrySubmissionMixin):
         position: Dict[str, Any],
         reason_prefix: str = "",
     ) -> bool:
+        if self._hold_breakout_adds(position, add_orders):
+            return False
         _, foreign_orders = self._split_owned_entry_orders(
             add_orders,
             position.get('side'),
@@ -4229,6 +4284,8 @@ class MartinBot(EntrySubmissionMixin):
         open_orders = self.fetch_open_orders()
         if open_orders is None:
             print("⚠️ 启动检查时无法获取挂单，跳过加仓单校验")
+            return
+        if self._hold_breakout_adds(position, open_orders):
             return
 
         position_side = str(position.get('side', '')).lower()
@@ -4885,6 +4942,7 @@ class MartinBot(EntrySubmissionMixin):
                 last_fill_time=raw.get('last_fill_time', ""),
                 cycle_first_order_id=str(raw.get('cycle_first_order_id') or ''),
                 cycle_first_client_oid=str(raw.get('cycle_first_client_oid') or ''),
+                cycle_breakout_anchor=raw.get('cycle_breakout_anchor'),
                 last_fill_order_id=raw.get('last_fill_order_id', ""),
                 last_fill_amount=raw.get('last_fill_amount', 0.0),
                 last_fill_price_source=raw.get('last_fill_price_source', ""),
@@ -5778,6 +5836,7 @@ class MartinBot(EntrySubmissionMixin):
         order_type: str = 'limit',
         intent_layer: Optional[int] = None,
         intent_equity: float = 0.0,
+        breakout_anchor: Optional[dict] = None,
     ) -> Optional[Dict[str, Any]]:
         with self.action_lock:
             if self._exit_in_progress.is_set():
@@ -5793,6 +5852,7 @@ class MartinBot(EntrySubmissionMixin):
                     lambda oid: self._create_order_idempotent(
                         order_type, order_side, size, create_price, {'clientOrderId': oid}
                     ),
+                    breakout_anchor=breakout_anchor,
                 )
 
             try:
@@ -5801,6 +5861,10 @@ class MartinBot(EntrySubmissionMixin):
                 if order_type == 'limit' and self._is_insufficient_balance_error(e):
                     retry_amount = self._calculate_retry_amount(amount, entry_price)
                     if retry_amount > 0 and retry_amount < amount:
+                        if intent_layer and intent_layer > 1 and self._breakout_add_blocked(
+                            {'side': 'long' if order_side == 'buy' else 'short'}
+                        ):
+                            return None
                         print(
                             f"⚠️ {label} 下单时可用保证金不足，自动缩量重试: "
                             f"{amount:.6f} -> {retry_amount:.6f}"
@@ -5983,6 +6047,7 @@ class MartinBot(EntrySubmissionMixin):
                 self.state.position_side = exchange_side
                 self.state.cycle_first_order_id = ''
                 self.state.cycle_first_client_oid = ''
+                self.state.cycle_breakout_anchor = None
                 # 方向变化代表旧策略周期身份已失效。旧 layer/pending_layer 绝不能
                 # 带入新方向，否则会用旧方向的待成交层级错误晋层。
                 self.state.layer = 0
@@ -6607,19 +6672,18 @@ class MartinBot(EntrySubmissionMixin):
         return False
 
     def _sr_gate_closed_break_confirmed(self, breakout_price: float, side: str) -> Optional[bool]:
-        """检查 sr_timeframe 最近 N 根已收盘K线是否全部有效破位。
+        confirmation = self._sr_breakout_confirmation_timeframe(breakout_price, side)
+        return None if confirmation is None else bool(confirmation)
 
-        - short: 收盘价全部 < breakout_price
-        - long:  收盘价全部 > breakout_price
-        返回 None 表示K线数据不可用（保守视为未确认）。
-        最后一根是未收盘K线，不参与确认。
-        """
+    def _sr_breakout_confirmation_timeframe(self, breakout_price: float, side: str) -> Optional[str]:
+        """Return the confirming closed-candle timeframe, '' for unconfirmed, or None for missing data."""
+        timeframe = str(getattr(self, 'sr_timeframe', '1h') or '1h')
         confirm_bars = max(
             1,
             int(self._safe_float(getattr(self, 'sr_gate_breakout_confirm_bars', 1), 1)),
         )
         df = self.fetch_ohlcv_df(
-            timeframe=str(getattr(self, 'sr_timeframe', '1h') or '1h'),
+            timeframe=timeframe,
             limit=confirm_bars + 30,
         )
         if df is None or len(df) < confirm_bars + 1:
@@ -6632,11 +6696,11 @@ class MartinBot(EntrySubmissionMixin):
         else:
             confirmed_1h = bool((closed > breakout_price).all())
         if confirmed_1h:
-            return True
+            return timeframe
         if bool(getattr(self, 'sr_gate_fast_confirm_enabled', False)):
             fast_tf = str(getattr(self, 'timeframe', '5m') or '5m')
             fast_bars = max(2, int(getattr(self, 'sr_gate_fast_confirm_bars', 2) or 2))
-            if fast_tf != str(getattr(self, 'sr_timeframe', '1h') or '1h'):
+            if fast_tf != timeframe:
                 df_fast = self.fetch_ohlcv_df(timeframe=fast_tf, limit=fast_bars + 10)
                 if df_fast is not None and len(df_fast) >= fast_bars + 1:
                     closed_fast = df_fast.iloc[-(fast_bars + 1):-1]
@@ -6645,10 +6709,10 @@ class MartinBot(EntrySubmissionMixin):
                         last_o = self._safe_float(closed_fast['open'].iloc[-1], 0.0)
                         last_c = self._safe_float(closes_f.iloc[-1], 0.0)
                         if side == 'short' and bool((closes_f < breakout_price).all()) and last_c < last_o:
-                            return True
+                            return fast_tf
                         if side == 'long' and bool((closes_f > breakout_price).all()) and last_c > last_o:
-                            return True
-        return False
+                            return fast_tf
+        return ''
 
     def _sr_entry_gate_check(
         self,
@@ -6723,6 +6787,7 @@ class MartinBot(EntrySubmissionMixin):
         level_name = '支撑' if is_short else '阻力'
         timeframe_label = str(getattr(self, 'sr_timeframe', '1h') or '1h')
 
+        watch_timeframe = None
         watch = getattr(self, '_sr_gate_watch', None)
         if not isinstance(watch, dict):
             watch = None
@@ -6751,7 +6816,8 @@ class MartinBot(EntrySubmissionMixin):
                     tol = max(abs(level) * 1e-5, 0.5)
                     in_opp = any(abs(self._safe_float(x, 0.0) - level) <= tol for x in opp_levels)
                     if in_opp and self._sr_closed_candles_on_trend_side(level, side, bars=2):
-                        role_flipped = True
+                        watch_timeframe = self._sr_breakout_confirmation_timeframe(breakout_price, side)
+                        role_flipped = not watch_timeframe
                 if obsolete or role_flipped:
                     if not simulate:
                         self._sr_gate_watch = None
@@ -6761,73 +6827,63 @@ class MartinBot(EntrySubmissionMixin):
                             print(f"↩️ SR闸门: 价格离开{level_name} {level:.2f} 区域，解除关注")
                     watch = None
 
-        if not watch:
-            if is_short:
-                levels = (
-                    sr.get('key_support')
-                    if 'key_support' in sr
-                    else sr.get('support')
-                ) or []
-            else:
-                levels = (
-                    sr.get('key_resistance')
-                    if 'key_resistance' in sr
-                    else sr.get('resistance')
-                ) or []
-            vp_raw = sr.get('vp_levels') or []
-            if vp_raw:
-                filtered_levels: List[float] = []
-                for cand in levels:
-                    c_val = self._safe_float(cand, 0.0)
-                    if c_val <= 0:
-                        continue
-                    c_tol = max(abs(c_val) * 1e-5, 0.5)
-                    is_vp_cand = any(abs(self._safe_float(vp, 0.0) - c_val) <= c_tol for vp in vp_raw)
-                    if is_vp_cand and self._sr_closed_candles_on_trend_side(c_val, side, bars=2):
-                        continue
-                    filtered_levels.append(c_val)
-                levels = filtered_levels
-            level = self._safe_float(levels[0], 0.0) if levels else 0.0
-            if level <= 0:
-                return _allow(f'无可用{level_name}(fail-open)')
-            distance = (price - level) if is_short else (level - price)
-            if distance > zone:
-                return _allow(
-                    f'距{level_name} {level:.2f} 还有 {distance:.2f}，超 zone {zone:.2f}，不拦截'
+        def evaluate(level: float, breakout_price: float, timeframe: Optional[str] = None) -> Dict[str, Any]:
+            if timeframe is None:
+                timeframe = self._sr_breakout_confirmation_timeframe(breakout_price, side)
+            if timeframe is None:
+                return _block(
+                    level, breakout_price, f'贴近{level_name} {level:.2f} 且破位确认K线不可用，保守拦截',
                 )
-            breakout_price = (level - buffer_width) if is_short else (level + buffer_width)
-            watch = {'side': side, 'level': level, 'breakout_price': breakout_price}
-            if not simulate:
-                self._sr_gate_watch = watch
-                print(
-                    f"⏸ SR闸门: 趋势{'空' if is_short else '多'}贴近{level_name} {level:.2f} "
-                    f"(zone {zone:.2f})，需 {timeframe_label} 收盘"
-                    f"{'<' if is_short else '>'} {breakout_price:.2f} 破位确认"
+            if not timeframe:
+                return _block(
+                    level, breakout_price,
+                    f"等 {timeframe_label} 收盘{'<' if is_short else '>'} {breakout_price:.2f} 破位确认"
+                    f'（当前关注{level_name} {level:.2f}）',
                 )
+            anchor = {'side': side, 'level': level, 'breakout_price': breakout_price, 'timeframe': timeframe}
+            reason = f"{level_name} {level:.2f} 已收盘破位({'<' if is_short else '>'} {breakout_price:.2f})，放行"
+            return {**info, 'breakout_anchor': anchor, 'reason': reason}
 
-        level = self._safe_float(watch.get('level'), 0.0)
-        breakout_price = self._safe_float(watch.get('breakout_price'), 0.0)
-        confirmed = self._sr_gate_closed_break_confirmed(breakout_price, side)
-        if confirmed is None:
-            return _block(
-                level,
-                breakout_price,
-                f'贴近{level_name} {level:.2f} 且破位确认K线不可用，保守拦截',
-            )
-        if confirmed:
-            if not simulate:
-                self._sr_gate_watch = None
-                print(
-                    f"✅ SR闸门: {level_name} {level:.2f} 已收盘破位"
-                    f"({'<' if is_short else '>'} {breakout_price:.2f})，放行"
-                )
-            return _allow(f'{level_name} {level:.2f} 已收盘破位，放行')
-        return _block(
-            level,
-            breakout_price,
-            f"等 {timeframe_label} 收盘{'<' if is_short else '>'} {breakout_price:.2f} 破位确认"
-            f'（当前关注{level_name} {level:.2f}）',
-        )
+        previous = None
+        if watch:
+            previous = evaluate(level, breakout_price, watch_timeframe)
+            if previous['blocked']:
+                return previous
+
+        # An older level may be confirmed while the current price is already at the next obstacle.
+        key = 'support' if is_short else 'resistance'
+        levels = sr.get('key_' + key, sr.get(key)) or []
+        vp_levels = sr.get('vp_levels') or []
+        result = previous
+        for value in levels:  # find_support_resistance orders levels nearest first.
+            candidate = self._safe_float(value, 0.0)
+            if candidate <= 0:
+                continue
+            if previous and (candidate >= level if is_short else candidate <= level):
+                continue
+            distance = (price - candidate) if is_short else (candidate - price)
+            if distance > zone:
+                if previous is None:
+                    return _allow(f'距{level_name} {candidate:.2f} 还有 {distance:.2f}，超 zone {zone:.2f}，不拦截')
+                break
+            tolerance = max(abs(candidate) * 1e-5, 0.5)
+            is_vp = any(abs(self._safe_float(vp, 0.0) - candidate) <= tolerance for vp in vp_levels)
+            if is_vp and self._sr_closed_candles_on_trend_side(candidate, side, bars=2):
+                continue
+            threshold = candidate - buffer_width if is_short else candidate + buffer_width
+            result = evaluate(candidate, threshold)
+            if result['blocked'] and not simulate:
+                self._sr_gate_watch = {'side': side, 'level': candidate, 'breakout_price': threshold}
+                print(f"⏸ SR闸门: 趋势{'空' if is_short else '多'}贴近{level_name} {candidate:.2f} "
+                      f"(zone {zone:.2f})，{result['reason']}")
+            break
+
+        if result is None:
+            return _allow(f'无可用{level_name}(fail-open)')
+        if not result['blocked'] and not simulate:
+            self._sr_gate_watch = None
+            print(f"✅ SR闸门: {result['reason']}（{result['breakout_anchor']['timeframe']}）")
+        return result
 
     def _sr_closed_candles_on_trend_side(self, level: float, side: str, bars: int = 2) -> bool:
         if level <= 0 or side not in ('short', 'long'):
@@ -7470,15 +7526,17 @@ class MartinBot(EntrySubmissionMixin):
                 return _allow(f'价格已远离{level_name}，记忆作废')
 
         timeframe_label = str(getattr(self, 'sr_timeframe', '1h') or '1h')
-        confirmed = self._sr_gate_closed_break_confirmed(breakout_price, side)
-        if confirmed is None:
+        confirmed_tf = self._sr_breakout_confirmation_timeframe(breakout_price, side)
+        if confirmed_tf is None:
             return _block(
                 level, breakout_price,
                 f'破位确认K线不可用，保守拦截（关注位 {level:.2f}）',
             )
-        if confirmed:
-            self._clear_break_memory(f'{timeframe_label} 收盘破位确认', simulate=simulate)
+        if confirmed_tf:
+            self._clear_break_memory(f'{confirmed_tf} 收盘破位确认', simulate=simulate)
             level_name = '支撑' if is_short else '阻力'
+            info['breakout_anchor'] = dict(side=side, level=level, breakout_price=breakout_price,
+                                           timeframe=confirmed_tf)
             return _allow(f'{level_name} {level:.2f} 已收盘破位，放行')
         level_name = '支撑' if is_short else '阻力'
         return _block(
@@ -9363,6 +9421,7 @@ class MartinBot(EntrySubmissionMixin):
                     entry_price,
                     "首仓",
                     order_type=entry_type, intent_layer=1, intent_equity=equity,
+                    breakout_anchor=gate_result.get('breakout_anchor') or break_memory_result.get('breakout_anchor'),
                 )
                 if order_response is None:
                     return False
@@ -9442,6 +9501,8 @@ class MartinBot(EntrySubmissionMixin):
             return False
         if not position:
             print(f"⚠️ 当前无持仓，跳过补挂第{layer_num}层")
+            return False
+        if self._breakout_add_blocked(position):
             return False
         plan = self._build_add_order_plan(layer_num, current_price, position=position)
         if plan is None:
@@ -10225,6 +10286,7 @@ class MartinBot(EntrySubmissionMixin):
                 if getattr(self.state, 'cycle_first_order_id', '') != order_id:
                     self.state.cycle_first_order_id = ''
                     self.state.cycle_first_client_oid = ''
+                    self.state.cycle_breakout_anchor = None
                 self.state.pending_entry_order_id = order_id
                 self.state.pending_entry_client_oid = client_oid
                 self.state.zero_fill_canceled_entry_order_id = ''
@@ -10489,6 +10551,7 @@ class MartinBot(EntrySubmissionMixin):
                                         self.state.pending_layer = self.state.layer
                                 self._save_runtime_state()
                                 if current_contracts > previous_contracts and not fill_ready:
+                                    self._hold_breakout_adds(position)
                                     self._write_live_snapshot(force=True, include_market=True)
                                     time.sleep(self.loop_interval)
                                     continue
@@ -10500,6 +10563,10 @@ class MartinBot(EntrySubmissionMixin):
                             if hard_cover != 'covered':
                                 # Keep the software exit checks above active while remote cover is unknown.
                                 self._suspend_unprotected_adds()
+                                time.sleep(self.loop_interval)
+                                continue
+                            if self._hold_breakout_adds(position):
+                                self._write_live_snapshot(force=False, include_market=True)
                                 time.sleep(self.loop_interval)
                                 continue
 
