@@ -52,7 +52,7 @@ def make_bot(**attrs):
     return bot
 
 
-def ctx(signal='SHORT', adx=38.0, rsi=30.0, atr=400.0, adx_series=None, price=78000.0):
+def ctx(signal='SHORT', adx=38.0, rsi=35.0, atr=400.0, adx_series=None, price=78000.0):
     if adx_series is None:
         adx_series = [36.0, 38.0]  # 默认抬升
     return {

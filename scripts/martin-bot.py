@@ -69,7 +69,7 @@ from trading.entry_submission import EntrySubmissionMixin
 from trading.submission_outcome import insufficient_funds_rejection
 from trading.exit_limit import trailing_limit
 from trading.ledger import normalize_ledger_entry
-from trading import breakout_guard, disaster_stop
+from trading import breakout_guard, disaster_stop, pending_maker
 from trading.fill_journal import FillJournal
 from trading.entry_gate_anchor import gate_anchor_fields, restore_gate_anchor
 
@@ -355,6 +355,8 @@ class RuntimeState:
     cycle_first_order_id: str = ""
     cycle_first_client_oid: str = ""
     cycle_breakout_anchor: Optional[dict] = None
+    cycle_maker_guard: Optional[dict] = None
+    maker_reentry_after: dict = field(default_factory=dict)
     last_fill_order_id: str = ""
     last_fill_amount: float = 0.0
     last_fill_price_source: str = ""
@@ -2368,6 +2370,7 @@ class MartinBot(EntrySubmissionMixin):
             self.state.cycle_first_order_id = ''
             self.state.cycle_first_client_oid = ''
             self.state.cycle_breakout_anchor = None
+            self.state.cycle_maker_guard = None
             self.state.last_fill_price = 0.0
             self.state.last_fill_time = ''
             self.state.last_fill_order_id = ''
@@ -3183,8 +3186,8 @@ class MartinBot(EntrySubmissionMixin):
             return min(entry_price, trigger_price)
         return max(entry_price, trigger_price)
 
-    def _breakout_add_blocked(self, position) -> bool:
-        return breakout_guard.add_blocked(self, position)
+    def _breakout_add_blocked(self, position, *, defer_boundary=False) -> Optional[bool]:
+        return breakout_guard.add_blocked(self, position, defer_boundary=defer_boundary)
 
     def _build_add_order_plan(
         self,
@@ -4090,7 +4093,10 @@ class MartinBot(EntrySubmissionMixin):
     def _hold_breakout_adds(self, position, open_orders=None):
         """Pause adds and cancel only the tracked add; a disappearing order still needs reconciliation."""
         cycle_state = self.state
-        if not self._breakout_add_blocked(position):
+        blocked = self._breakout_add_blocked(position, defer_boundary=True)
+        if blocked is None:
+            return True  # Hold the existing order steady pending the next candle publication.
+        if not blocked:
             return False
         with self.action_lock:
             if (self.state is not cycle_state or self._exit_in_progress.is_set()
@@ -4630,6 +4636,12 @@ class MartinBot(EntrySubmissionMixin):
         self._structure_tp_report_transition(True, info)
         return adjusted_activate, adjusted_trail, info
 
+    def _confirmed_breakout_pause(self, side, layer):
+        anchor = getattr(self.state, 'cycle_breakout_anchor', None)
+        return bool(layer >= 2 and isinstance(anchor, dict) and anchor.get('paused') is True
+                    and anchor.get('side') == side and anchor.get('cycle_client_oid')
+                    and anchor['cycle_client_oid'] == self.state.cycle_first_client_oid)
+
     def _build_risk_context(self, position_side: Optional[str] = None, layer: Optional[int] = None) -> Optional[Dict[str, float]]:
         df = self.fetch_ohlcv_df(limit=80)
         if df is None:
@@ -4657,6 +4669,8 @@ class MartinBot(EntrySubmissionMixin):
                 or (effective_side == 'short' and ema_fast > ema_slow)
             )
         )
+        if self._confirmed_breakout_pause(effective_side, effective_layer):
+            is_counter_trend = True
         if not is_counter_trend and effective_layer >= 2:
             short_term_reversal = bool(
                 ema_fast > 0
@@ -4884,7 +4898,7 @@ class MartinBot(EntrySubmissionMixin):
     ) -> Optional[Dict[str, float]]:
         side = str(position.get('side', self.state.position_side or '')).lower()
         layer = int(self.state.layer)
-        key = (side, layer)
+        key = (side, layer, self._confirmed_breakout_pause(side, layer))
         now = time.time()
         if (
             not force
@@ -4943,6 +4957,8 @@ class MartinBot(EntrySubmissionMixin):
                 cycle_first_order_id=str(raw.get('cycle_first_order_id') or ''),
                 cycle_first_client_oid=str(raw.get('cycle_first_client_oid') or ''),
                 cycle_breakout_anchor=raw.get('cycle_breakout_anchor'),
+                cycle_maker_guard=raw.get('cycle_maker_guard'),
+                maker_reentry_after=raw.get('maker_reentry_after') or {},
                 last_fill_order_id=raw.get('last_fill_order_id', ""),
                 last_fill_amount=raw.get('last_fill_amount', 0.0),
                 last_fill_price_source=raw.get('last_fill_price_source', ""),
@@ -5023,7 +5039,8 @@ class MartinBot(EntrySubmissionMixin):
                     print("🛑 插针预挂单尚未确认撤销，保留运行态并拒绝重置为 IDLE")
                     return False
             with self.state_lock:
-                self.state = RuntimeState(symbol=self.symbol, entry_submission=self.state.entry_submission)
+                self.state = RuntimeState(symbol=self.symbol, entry_submission=self.state.entry_submission,
+                                          maker_reentry_after=self.state.maker_reentry_after)
                 self._last_risk_log_profit_pct = 0.0
                 self._risk_context = None
                 self._risk_context_at = 0.0
@@ -5837,6 +5854,7 @@ class MartinBot(EntrySubmissionMixin):
         intent_layer: Optional[int] = None,
         intent_equity: float = 0.0,
         breakout_anchor: Optional[dict] = None,
+        maker_guard: Optional[dict] = None,
     ) -> Optional[Dict[str, Any]]:
         with self.action_lock:
             if self._exit_in_progress.is_set():
@@ -5852,7 +5870,7 @@ class MartinBot(EntrySubmissionMixin):
                     lambda oid: self._create_order_idempotent(
                         order_type, order_side, size, create_price, {'clientOrderId': oid}
                     ),
-                    breakout_anchor=breakout_anchor,
+                    breakout_anchor=breakout_anchor, maker_guard=maker_guard,
                 )
 
             try:
@@ -6048,6 +6066,7 @@ class MartinBot(EntrySubmissionMixin):
                 self.state.cycle_first_order_id = ''
                 self.state.cycle_first_client_oid = ''
                 self.state.cycle_breakout_anchor = None
+                self.state.cycle_maker_guard = None
                 # 方向变化代表旧策略周期身份已失效。旧 layer/pending_layer 绝不能
                 # 带入新方向，否则会用旧方向的待成交层级错误晋层。
                 self.state.layer = 0
@@ -6623,6 +6642,24 @@ class MartinBot(EntrySubmissionMixin):
             return None, None
         return context['signal'], context['price']
 
+    def _first_entry_requires_trend_pullback(
+        self,
+        side: str,
+        trend_context: Optional[Dict[str, Any]],
+    ) -> bool:
+        if not self.strong_trend_entry_enabled or not trend_context:
+            return False
+        signal = str(trend_context.get('signal') or '').upper()
+        market_state = str(trend_context.get('market_state') or '').upper()
+        trend_state = 'TREND_UP' if side == 'long' else 'TREND_DOWN'
+        if signal != side.upper() or (market_state and market_state != trend_state):
+            return False
+        adx = self._safe_float(trend_context.get('adx'))
+        if not math.isfinite(adx) or adx < self.strong_trend_entry_adx:
+            return False
+        rsi = self._safe_float(trend_context.get('rsi'))
+        return (70.0 <= rsi <= 100.0) if side == 'long' else (0.0 < rsi <= 30.0)
+
     def _first_entry_should_use_aggressive_trend_plan(
         self,
         trade_side: str,
@@ -6634,6 +6671,8 @@ class MartinBot(EntrySubmissionMixin):
         adx = self._safe_float(trend_context.get('adx'), 0.0)
         desired_signal = 'LONG' if trade_side.lower() == 'long' else 'SHORT'
         if signal != desired_signal or adx < self.strong_trend_entry_adx:
+            return False
+        if self._first_entry_requires_trend_pullback(trade_side.lower(), trend_context):
             return False
         # 防止在强趋势末端（如 ADX > 42）或动能已开始反弹修复时直接市价追尾，改为挂回踩限价单
         max_adx = self._safe_float(getattr(self, 'strong_trend_max_adx', 42.0), 42.0)
@@ -6701,7 +6740,7 @@ class MartinBot(EntrySubmissionMixin):
             fast_tf = str(getattr(self, 'timeframe', '5m') or '5m')
             fast_bars = max(2, int(getattr(self, 'sr_gate_fast_confirm_bars', 2) or 2))
             if fast_tf != timeframe:
-                df_fast = self.fetch_ohlcv_df(timeframe=fast_tf, limit=fast_bars + 10)
+                df_fast = self.fetch_ohlcv_df(timeframe=fast_tf, limit=max(20, fast_bars + 10))
                 if df_fast is not None and len(df_fast) >= fast_bars + 1:
                     closed_fast = df_fast.iloc[-(fast_bars + 1):-1]
                     if len(closed_fast) >= fast_bars:
@@ -8419,6 +8458,7 @@ class MartinBot(EntrySubmissionMixin):
             'source': 'structure',
             'order_side': order_side,
         }
+        maker_offset = min(max(self.level_offset_pct * 0.5, 0.00015), 0.0003)
 
         if self._first_entry_should_use_aggressive_trend_plan(side, trend_context):
             if self.strong_trend_entry_mode == 'market':
@@ -8428,7 +8468,6 @@ class MartinBot(EntrySubmissionMixin):
                 return plan
 
             if self.strong_trend_entry_mode == 'passive_limit':
-                maker_offset = min(max(self.level_offset_pct * 0.5, 0.00015), 0.0003)
                 if side == 'long':
                     plan['entry_price'] = current_price * (1 - maker_offset)
                 else:
@@ -8450,6 +8489,35 @@ class MartinBot(EntrySubmissionMixin):
             self.level_offset_pct,
             min(self.strong_trend_max_pullback_pct, atr_pullback_ratio) if atr_pullback_ratio > 0 else self.level_offset_pct,
         )
+
+        if self._first_entry_requires_trend_pullback(side, trend_context):
+            label = '阻力' if side == 'short' else '支撑'
+            plan.update(
+                source='strong_trend_structure_pullback',
+                blocked=True,
+                reason=f'强趋势 RSI 热区缺少足够远的{label}，等待结构回撤',
+            )
+            if not math.isfinite(current_price) or current_price <= 0:
+                return plan
+
+            # 热区报价必须锚定结构，且经价格精度处理后仍深于普通回撤报价。
+            min_distance = current_price * max(allowed_pullback_pct, maker_offset)
+            direction = 1 if side == 'short' else -1
+            levels = (sr or {}).get('resistance' if side == 'short' else 'support') or []
+            candidates = []
+            for level in levels:
+                structure_price = self._safe_float(level) * (1 - direction * self.level_offset_pct)
+                if not (0 < structure_price < math.inf
+                        and direction * (structure_price - current_price) > min_distance):
+                    continue
+                rounded_price = self._price_to_precision(structure_price)
+                if (0 < rounded_price < math.inf
+                        and direction * (rounded_price - current_price) > min_distance):
+                    candidates.append(rounded_price)
+            if candidates:
+                nearest_price = min(candidates) if side == 'short' else max(candidates)
+                plan.update(entry_price=nearest_price, blocked=False, reason='')
+            return plan
 
         if sr:
             if side == 'short':
@@ -9277,6 +9345,8 @@ class MartinBot(EntrySubmissionMixin):
         """
         print(f"\n--- 部署 [{trade_side}] 首仓 ---")
 
+        if pending_maker.reentry_blocked(self, trade_side):
+            return False
         if self._exit_in_progress.is_set():
             print("⚠️ 当前正在执行平仓流程，跳过首仓挂单")
             return False
@@ -9370,6 +9440,9 @@ class MartinBot(EntrySubmissionMixin):
             sr,
             trend_context=trend_context,
         )
+        if entry_plan.get('blocked'):
+            print(f"⏸ 首仓等待结构回踩: {entry_plan['reason']}")
+            return False
         entry_type = str(entry_plan.get('entry_type', 'limit')).lower()
         entry_price = self._safe_float(entry_plan.get('entry_price', current_price), current_price)
         if entry_type == 'limit':
@@ -9415,6 +9488,20 @@ class MartinBot(EntrySubmissionMixin):
                     self._finalize_full_exit(reason="首仓前核对上轮止损委托")
                     return False
 
+                if pending_maker.reentry_blocked(self, trade_side):
+                    return False
+                maker_guard = None
+                if entry_type == 'limit':
+                    signal_tf = getattr(self, 'timeframe', '5m')
+                    strong_entry = entry_plan.get('source') in {
+                        'strong_trend_passive_maker', 'strong_trend_structure_pullback',
+                    }
+                    lifetime = (2 * self._timeframe_seconds(signal_tf) if strong_entry
+                                else self._timeframe_seconds(getattr(self, 'sr_timeframe', '1h')))
+                    maker_guard = dict(side=trade_side, price=entry_price,
+                                       atr=self._safe_float((trend_context or {}).get('atr')),
+                                       reference_price=current_price, lifetime_ms=int(1000 * lifetime),
+                                       timeframe=signal_tf)
                 order_response = self._submit_entry_order(
                     order_side,
                     amount,
@@ -9422,6 +9509,7 @@ class MartinBot(EntrySubmissionMixin):
                     "首仓",
                     order_type=entry_type, intent_layer=1, intent_equity=equity,
                     breakout_anchor=gate_result.get('breakout_anchor') or break_memory_result.get('breakout_anchor'),
+                    maker_guard=maker_guard,
                 )
                 if order_response is None:
                     return False
@@ -10287,6 +10375,7 @@ class MartinBot(EntrySubmissionMixin):
                     self.state.cycle_first_order_id = ''
                     self.state.cycle_first_client_oid = ''
                     self.state.cycle_breakout_anchor = None
+                    self.state.cycle_maker_guard = None
                 self.state.pending_entry_order_id = order_id
                 self.state.pending_entry_client_oid = client_oid
                 self.state.zero_fill_canceled_entry_order_id = ''
@@ -10816,6 +10905,10 @@ class MartinBot(EntrySubmissionMixin):
                             trend_context = self.get_trend_context()
                             signal = trend_context['signal'] if trend_context else None
                             price = trend_context['price'] if trend_context else None
+                            if pending_maker.check_open(self, open_orders, price):
+                                self._write_live_snapshot(force=False, include_market=True)
+                                time.sleep(self.loop_interval)
+                                continue
 
                             if self.state.position_side == 'long' and signal == 'SHORT':
                                 print("⚠️ 原计划做多，但当前更适合反向做空，撤单重挂")

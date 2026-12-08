@@ -4,6 +4,9 @@ import re
 import time
 
 
+_ROLLOVER_GRACE_MS = 2_000
+
+
 def _closed_bars(bot, timeframe, interval, now):
     key = (bot.symbol, timeframe)
     cache = getattr(bot, '_breakout_candle_cache', None)
@@ -22,22 +25,36 @@ def _closed_bars(bot, timeframe, interval, now):
         now = int(time.time() * 1000)
         closed = []
         previous = None
-        for opening, close in rows:
+        for index, (opening, close) in enumerate(rows):
             start, price = int(opening), float(close)
-            if (start != opening or start < 1_000_000_000_000 or start > now
+            if (start != opening or start < 1_000_000_000_000
                     or not math.isfinite(price) or price <= 0
                     or (previous and start <= previous[0])):
                 raise ValueError('invalid candle')
+            if start > now:
+                if (index == len(rows) - 1 and closed and start - now <= _ROLLOVER_GRACE_MS
+                        and previous[0] == closed[-1][0] and start == previous[0] + interval):
+                    # The next exchange candle is visible, but the local clock has
+                    # yet to reach its opening. Do not certify the preceding close.
+                    return closed, True
+                raise ValueError('future candle')
             if previous and start == previous[0] + interval:
                 closed.append((start, previous[1]))
             previous = (start, price)
-        if closed and 0 <= now - closed[-1][0] < interval:
-            bars = closed
+        if closed:
+            next_open = closed[-1][0] + interval
+            if now < next_open:
+                bars = closed
+            elif previous[0] == closed[-1][0] and now < next_open + _ROLLOVER_GRACE_MS:
+                # The API may briefly omit the next candle at rollover. The
+                # last row then has no successor to confirm its own close.
+                return closed, True
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         pass
-    until = bars[-1][0] + interval if bars else now + 5000
-    bot._breakout_candle_cache = (key, now, until, bars)
-    return bars
+    until = bars[-1][0] + interval - _ROLLOVER_GRACE_MS if bars else now + 5000
+    result = (bars, False)
+    bot._breakout_candle_cache = (key, now, until, result)
+    return result
 
 
 def _state_after_bars(anchor, bars, interval):
@@ -66,7 +83,8 @@ def _state_after_bars(anchor, bars, interval):
     return paused, last
 
 
-def add_blocked(bot, position):
+def add_blocked(bot, position, *, defer_boundary=False):
+    """Return None on a healthy rollover delay if the caller can defer cancellation."""
     state = bot.state
     anchor = getattr(state, 'cycle_breakout_anchor', None)
     if anchor is None:
@@ -83,7 +101,7 @@ def add_blocked(bot, position):
         interval = int(bot._timeframe_seconds(timeframe) * 1000)
         if interval <= 0 or int(anchor.get('armed_at_ms', 0)) > now:
             return True
-        bars = _closed_bars(bot, timeframe, interval, now)
+        bars, boundary_pending = _closed_bars(bot, timeframe, interval, now)
         if not bars:
             return True
         paused, last = _state_after_bars(anchor, bars, interval)
@@ -97,8 +115,13 @@ def add_blocked(bot, position):
             if (bot.state is not state or state.cycle_breakout_anchor is not anchor
                     or state.cycle_first_client_oid != anchor['cycle_client_oid']):
                 return True
+            if boundary_pending and anchor.get('paused', False):
+                return True
+            blocked = paused
+            if boundary_pending and not paused:
+                blocked = None if defer_boundary else True
             if last == anchor.get('last_close_ms', 0) and paused == anchor.get('paused', False):
-                return paused
+                return blocked
             updated = dict(anchor, paused=paused, last_close_ms=last)
             state.cycle_breakout_anchor = updated
         try:
@@ -115,4 +138,4 @@ def add_blocked(bot, position):
         if paused != anchor.get('paused', False):
             action = '暂停加仓' if paused else '恢复加仓评估'
             print(f"🧭 {timeframe} 收盘 {bars[-1][1]:.2f}，原突破位 {anchor['level']}，{action}")
-        return paused
+        return blocked

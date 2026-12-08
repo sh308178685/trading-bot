@@ -25,9 +25,11 @@ class EntrySubmissionRecoveryTests(unittest.TestCase):
 
     def test_first_entry_recovers_its_own_breakout_anchor_after_restart(self):
         anchor = dict(side="long", level=100, breakout_price=101, timeframe="1h")
+        maker = dict(side="long", price=102, reference_price=103, atr=2, timeframe="5m", lifetime_ms=600000)
         create = mock.Mock(side_effect=ccxt.RequestTimeout("reply lost"))
         with self.bot.action_lock, self.assertRaises(ccxt.RequestTimeout):
-            self.bot._send_planned_entry(1, "buy", .1, 102, 200, create, breakout_anchor=anchor)
+            self.bot._send_planned_entry(1, "buy", .1, 102, 200, create, breakout_anchor=anchor,
+                                         maker_guard=maker)
         self.bot.state = deepcopy(self.snapshots[0])
         intent = self.bot.state.entry_submission
         saved = intent["breakout_anchor"]
@@ -37,6 +39,9 @@ class EntrySubmissionRecoveryTests(unittest.TestCase):
         self.bot._resolve_order_id_from_client_oid = mock.Mock(return_value="recovered-first")
         self.bot._recover_entry_submission()
         self.assertEqual(self.snapshots[-1].cycle_breakout_anchor, saved)
+        self.assertEqual(self.snapshots[-1].cycle_maker_guard, {
+            **maker, "cycle_client_oid": intent["client_oid"], "armed_at_ms": saved["armed_at_ms"],
+        })
         self.assertEqual(self.bot.state.cycle_first_client_oid, saved["cycle_client_oid"])
 
     def test_new_first_order_without_breakout_replaces_prior_cycle_anchor(self):

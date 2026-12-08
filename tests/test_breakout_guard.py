@@ -101,6 +101,7 @@ class BreakoutGuardTests(unittest.TestCase):
     def test_cache_rechecks_at_boundary_even_on_api_failure(self):
         self.bars([103])
         self.assertFalse(self.check())
+        self.bot.fetch_ohlcv_df.return_value = None
         self.now = END + HOUR
         self.assertTrue(self.check())
         self.assertEqual(self.bot.fetch_ohlcv_df.call_count, 2)
