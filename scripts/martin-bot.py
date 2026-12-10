@@ -6621,10 +6621,24 @@ class MartinBot(EntrySubmissionMixin):
             self._safe_float(v)
             for v in df['adx'].tail(self.adx_regime_shift_lookback_bars + 1).tolist()
         ]
+        live_open_val = self._safe_float(row.get('open'), 0.0)
+        prev_open_val = (
+            self._safe_float(df['open'].iloc[-2], 0.0)
+            if len(df) >= 2 and 'open' in df.columns
+            else 0.0
+        )
+        prev_close_val = (
+            self._safe_float(df['close'].iloc[-2], 0.0)
+            if len(df) >= 2 and 'close' in df.columns
+            else 0.0
+        )
         return {
             'market_state': market_state,
             'signal': signal,
             'price': current_price,
+            'live_open': live_open_val,
+            'prev_open': prev_open_val,
+            'prev_close': prev_close_val,
             'ema_fast': fast_ema_val,
             'ema_slow': slow_ema_val,
             'rsi': rsi_val,
@@ -7022,18 +7036,70 @@ class MartinBot(EntrySubmissionMixin):
         live_high = self._safe_float(live_bar['high'], 0.0) if live_bar is not None else 0.0
         ctx_rsi = self._safe_float(trend_context.get('rsi'), None)
         counter_atr_ratio = self._safe_float(getattr(self, 'live_candle_counter_atr_ratio', 0.45), 0.45)
-        if counter_atr_ratio > 0 and live_open > 0 and atr > 0:
+        if counter_atr_ratio > 0 and atr > 0:
             counter_thresh = atr * counter_atr_ratio
-            if side == 'short' and (price - live_open) >= counter_thresh:
-                return _block(
-                    f'当前实盘5mK线正强力阳线反抽(+{price - live_open:.2f}≥{counter_thresh:.2f}，'
-                    f'{counter_atr_ratio:.2f}×ATR)，禁止顶着拉盘阳线追空'
-                )
-            if side == 'long' and (live_open - price) >= counter_thresh:
-                return _block(
-                    f'当前实盘5mK线正强力阴线砸盘(-{live_open - price:.2f}≥{counter_thresh:.2f}，'
-                    f'{counter_atr_ratio:.2f}×ATR)，禁止顶着砸盘阴线追多'
-                )
+            if live_open > 0:
+                if side == 'short' and (price - live_open) >= counter_thresh:
+                    return _block(
+                        f'当前实盘5mK线正强力阳线反抽(+{price - live_open:.2f}≥{counter_thresh:.2f}，'
+                        f'{counter_atr_ratio:.2f}×ATR)，禁止顶着拉盘阳线追空'
+                    )
+                if side == 'long' and (live_open - price) >= counter_thresh:
+                    return _block(
+                        f'当前实盘5mK线正强力阴线砸盘(-{live_open - price:.2f}≥{counter_thresh:.2f}，'
+                        f'{counter_atr_ratio:.2f}×ATR)，禁止顶着砸盘阴线追多'
+                    )
+            # 刚收盘的前一根5mK线若为逆向强实体，在现价尚未修复半幅前延续拦截，防止换线瞬间接飞刀
+            if len(closed) >= 1 and 'open' in closed.columns and 'close' in closed.columns:
+                prev_bar = closed.iloc[-1]
+                prev_open = self._safe_float(prev_bar['open'], 0.0)
+                prev_close = self._safe_float(prev_bar['close'], 0.0)
+                if prev_open > 0 and prev_close > 0:
+                    if side == 'short':
+                        prev_rise = prev_close - prev_open
+                        reclaim_px = prev_close - prev_rise * 0.5
+                        if prev_rise >= counter_thresh and price > reclaim_px:
+                            return _block(
+                                f'刚收盘5mK线强力阳线反抽(+{prev_rise:.2f}≥{counter_thresh:.2f}，'
+                                f'{counter_atr_ratio:.2f}×ATR)且现价尚未回落半幅({reclaim_px:.2f})，禁止换线逆势追空'
+                            )
+                    elif side == 'long':
+                        prev_drop = prev_open - prev_close
+                        reclaim_px = prev_close + prev_drop * 0.5
+                        if prev_drop >= counter_thresh and price < reclaim_px:
+                            return _block(
+                                f'刚收盘5mK线强力阴线砸盘(-{prev_drop:.2f}≥{counter_thresh:.2f}，'
+                                f'{counter_atr_ratio:.2f}×ATR)且现价尚未修复半幅({reclaim_px:.2f})，禁止换线接刀追多'
+                            )
+
+        def _check_consecutive_counter_drift() -> Optional[Dict[str, Any]]:
+            if counter_atr_ratio <= 0 or atr <= 0 or len(closed) < 3:
+                return None
+            if 'open' not in closed.columns or 'close' not in closed.columns:
+                return None
+            recent3 = closed.tail(3)
+            opens3 = [self._safe_float(v, 0.0) for v in recent3['open'].tolist()]
+            closes3 = [self._safe_float(v, 0.0) for v in recent3['close'].tolist()]
+            if any(v <= 0 for v in opens3 + closes3):
+                return None
+            drift_thresh = atr * counter_atr_ratio * 1.5
+            if side == 'long':
+                all_bear = all(c < o for o, c in zip(opens3, closes3))
+                cum_drop = opens3[0] - closes3[-1]
+                if all_bear and cum_drop >= drift_thresh and price < opens3[-1]:
+                    return _block(
+                        f'近3根已收盘5mK线连续收阴回落(-{cum_drop:.2f}≥{drift_thresh:.2f})'
+                        f'且现价未站回前阴开盘({opens3[-1]:.2f})，禁止逆势接刀追多'
+                    )
+            elif side == 'short':
+                all_bull = all(c > o for o, c in zip(opens3, closes3))
+                cum_rise = closes3[-1] - opens3[0]
+                if all_bull and cum_rise >= drift_thresh and price > opens3[-1]:
+                    return _block(
+                        f'近3根已收盘5mK线连续收阳反抽(+{cum_rise:.2f}≥{drift_thresh:.2f})'
+                        f'且现价未跌破前阳开盘({opens3[-1]:.2f})，禁止逆势追空'
+                    )
+            return None
 
         if side == 'short':
             # 将当前未收盘K线的盘中极值纳入洗盘低点与RSI统计，避免5m插针底当根K线暴力V反被漏判
@@ -7057,8 +7123,14 @@ class MartinBot(EntrySubmissionMixin):
                 and (washout <= washout_limit + 6.0)
             )
             if washout > washout_limit and not intrabar_v_bounce:
+                drift_block = _check_consecutive_counter_drift()
+                if drift_block is not None:
+                    return drift_block
                 return _allow(f'窗口内无洗盘超卖（RSI最低 {washout:.1f}）')
             if bounce < threshold:
+                drift_block = _check_consecutive_counter_drift()
+                if drift_block is not None:
+                    return drift_block
                 return _allow(
                     f'距洗盘低点 {washout_low:.2f} 仅 {bounce:.2f} < {threshold:.2f}，V反弹未确立'
                 )
@@ -7104,8 +7176,14 @@ class MartinBot(EntrySubmissionMixin):
                 and (blowoff >= blowoff_limit - 6.0)
             )
             if blowoff < blowoff_limit and not intrabar_v_drop:
+                drift_block = _check_consecutive_counter_drift()
+                if drift_block is not None:
+                    return drift_block
                 return _allow(f'窗口内无狂热超买（RSI最高 {blowoff:.1f}）')
             if drop < threshold:
+                drift_block = _check_consecutive_counter_drift()
+                if drift_block is not None:
+                    return drift_block
                 return _allow(
                     f'距狂热高点 {washout_high:.2f} 仅 {drop:.2f} < {threshold:.2f}，V反转未确立'
                 )
@@ -7761,12 +7839,21 @@ class MartinBot(EntrySubmissionMixin):
         v_rev_blocked = bool(
             self._v_reversal_gate_check(side, trend_context).get('blocked')
         )
+        live_open = self._safe_float(trend_context.get('live_open'), 0.0)
+        prev_open = self._safe_float(trend_context.get('prev_open'), 0.0)
+        prev_close = self._safe_float(trend_context.get('prev_close'), 0.0)
         if side == 'short':
             break_target = last_exit_price - break_band
+            breakout_momentum_ok = (
+                (live_open <= 0 or price <= live_open)
+                and (prev_close <= 0 or price <= prev_close)
+                and not (prev_open > 0 and prev_close > prev_open and price >= prev_open)
+            )
             if (
                 price <= break_target
                 and (rsi <= 0 or rsi > short_rsi_cap)
                 and dist_to_ema <= break_ema_cap
+                and breakout_momentum_ok
                 and not v_rev_blocked
             ):
                 return _allow(
@@ -7777,15 +7864,21 @@ class MartinBot(EntrySubmissionMixin):
             info['reason'] = (
                 f'上一轮空单离场于 {last_exit_price:.2f}，当前 {price:.2f} 既未回踩'
                 f'EMA{self.fast_ema_period}({ema_fast:.2f}±{pullback_band:.0f})修复，'
-                f'也未健康破低(≤{break_target:.2f}、RSI>{short_rsi_cap:.0f}、距EMA≤{break_ema_cap:.0f}且非V反期，当前RSI={rsi:.1f})，拒绝尾浪重开'
+                f'也未健康破低(≤{break_target:.2f}、RSI>{short_rsi_cap:.0f}、距EMA≤{break_ema_cap:.0f}且顺势非V反，当前RSI={rsi:.1f})，拒绝尾浪重开'
             )
             return info
 
         break_target = last_exit_price + break_band
+        breakout_momentum_ok = (
+            (live_open <= 0 or price >= live_open)
+            and (prev_close <= 0 or price >= prev_close)
+            and not (prev_open > 0 and prev_close < prev_open and price <= prev_open)
+        )
         if (
             price >= break_target
             and (rsi <= 0 or rsi < long_rsi_floor)
             and dist_to_ema <= break_ema_cap
+            and breakout_momentum_ok
             and not v_rev_blocked
         ):
             return _allow(
@@ -7796,7 +7889,7 @@ class MartinBot(EntrySubmissionMixin):
         info['reason'] = (
             f'上一轮多单离场于 {last_exit_price:.2f}，当前 {price:.2f} 既未回踩'
             f'EMA{self.fast_ema_period}({ema_fast:.2f}±{pullback_band:.0f})修复，'
-            f'也未健康破高(≥{break_target:.2f}且RSI<{long_rsi_floor:.0f}，当前RSI={rsi:.1f})，拒绝尾浪重开'
+            f'也未健康破高(≥{break_target:.2f}、RSI<{long_rsi_floor:.0f}且顺势非V反，当前RSI={rsi:.1f})，拒绝尾浪重开'
         )
         return info
 
