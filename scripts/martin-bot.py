@@ -2158,6 +2158,12 @@ class MartinBot(EntrySubmissionMixin):
             else 2
         )
         scale = 1.0 + max(layer_num - base_depth_layer, 0) * depth_scale
+        if is_phase2 and kind == 'spacing':
+            max_phase2_scale = self._safe_float(
+                getattr(self, 'phase2_spacing_depth_scale_cap', 1.25), 1.25
+            )
+            if max_phase2_scale >= 1.0:
+                scale = min(scale, max_phase2_scale)
         ratios = [max(base_pct, 0.0) * scale]
         if current_price > 0 and atr_value > 0 and atr_multiplier > 0:
             ratios.append((atr_value * atr_multiplier * scale) / current_price)
@@ -3093,6 +3099,46 @@ class MartinBot(EntrySubmissionMixin):
             return 0.0
         return self._safe_float(self.state.last_fill_price, 0.0)
 
+    def _hard_stop_safe_bound_price(
+        self,
+        side: str,
+        avg_price: float,
+        safety_ratio: float = 0.85,
+    ) -> float:
+        """返回相对硬止损线留有安全缓冲的最远合法补仓价（多单为下限，空单为上限）。"""
+        max_loss_cfg = self._safe_float(getattr(self, 'max_loss_pct', 0.0), 0.0)
+        lev_cfg = max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
+        if max_loss_cfg <= 0 or avg_price <= 0 or safety_ratio <= 0:
+            return 0.0
+        stop_move_cap = (max_loss_cfg / lev_cfg) * safety_ratio
+        if side == 'short':
+            return avg_price * (1.0 + stop_move_cap)
+        return avg_price * (1.0 - stop_move_cap)
+
+    def _clamp_spacing_ratio_to_hard_stop(
+        self,
+        spacing_ratio: float,
+        side: str,
+        anchor_price: float,
+        avg_price: float,
+        safety_ratio: float = 0.85,
+    ) -> float:
+        """将深层最小间距收敛在硬止损安全边界内，避免 L6/L7 被挤到硬止损外侧无法成交。"""
+        ratio = max(self._safe_float(spacing_ratio, 0.0), 0.0)
+        if ratio <= 0 or anchor_price <= 0 or avg_price <= 0:
+            return ratio
+        bound_price = self._hard_stop_safe_bound_price(side, avg_price, safety_ratio=safety_ratio)
+        if bound_price <= 0:
+            return ratio
+        if side == 'short':
+            max_safe_gap = (bound_price - anchor_price) / anchor_price
+        else:
+            max_safe_gap = (anchor_price - bound_price) / anchor_price
+        if max_safe_gap <= 0:
+            return ratio
+        min_floor = min(ratio, 0.005)
+        return min(ratio, max(max_safe_gap, min_floor))
+
     def _enforce_layer_spacing(
         self,
         proposed_price: float,
@@ -3121,9 +3167,25 @@ class MartinBot(EntrySubmissionMixin):
         if anchor_price <= 0:
             return 0.0
 
+        spacing_ratio = self._clamp_spacing_ratio_to_hard_stop(
+            spacing_ratio,
+            side,
+            anchor_price,
+            avg_price,
+        )
+        bound_price = self._hard_stop_safe_bound_price(side, avg_price)
+
         if side == 'long':
-            return min(proposed_price, anchor_price * (1 - spacing_ratio))
-        return max(proposed_price, anchor_price * (1 + spacing_ratio))
+            limit_price = anchor_price * (1 - spacing_ratio)
+            enforced = min(proposed_price, limit_price)
+            if bound_price > 0 and bound_price < anchor_price:
+                enforced = max(enforced, min(bound_price, limit_price))
+            return enforced
+        limit_price = anchor_price * (1 + spacing_ratio)
+        enforced = max(proposed_price, limit_price)
+        if bound_price > 0 and bound_price > anchor_price:
+            enforced = min(enforced, max(bound_price, limit_price))
+        return enforced
 
     def _is_add_order_plan_spacing_valid(self, plan: Dict[str, Any]) -> bool:
         if not self._has_verified_last_fill_price():
@@ -3321,6 +3383,12 @@ class MartinBot(EntrySubmissionMixin):
             print(f"🛑 第{layer_num}层缺少可靠成交锚点，禁止下单")
             return None
         spacing_anchor_price = self._safe_float(self.state.last_fill_price, 0.0)
+        spacing_ratio = self._clamp_spacing_ratio_to_hard_stop(
+            spacing_ratio,
+            side,
+            spacing_anchor_price,
+            avg_price,
+        )
         entry_price = self._layer_price_to_safe_precision(
             entry_price,
             side,
@@ -8961,7 +9029,21 @@ class MartinBot(EntrySubmissionMixin):
             else 2
         )
         depth_scale = 0.25 if int(layer_num or 1) >= 2 else 0.0
-        min_gap_ratio = base_min_gap * (1.0 + max(int(layer_num or 1) - base_depth_layer, 0) * depth_scale)
+        scale = 1.0 + max(int(layer_num or 1) - base_depth_layer, 0) * depth_scale
+        if is_phase2:
+            max_phase2_scale = self._safe_float(
+                getattr(self, 'phase2_spacing_depth_scale_cap', 1.25), 1.25
+            )
+            if max_phase2_scale >= 1.0:
+                scale = min(scale, max_phase2_scale)
+        min_gap_ratio = base_min_gap * scale
+        if last_fill_price > 0 and avg_price > 0:
+            min_gap_ratio = self._clamp_spacing_ratio_to_hard_stop(
+                min_gap_ratio,
+                side,
+                last_fill_price,
+                avg_price,
+            )
         max_gap_base = max(
             self._safe_float(getattr(self, 'structure_max_layer_gap_pct', 0.032), 0.032),
             min_gap_ratio * 1.35,
