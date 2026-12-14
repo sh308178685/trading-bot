@@ -106,6 +106,7 @@ class GateOrderTradeSafetyMixin:
         best_profit_pct: Optional[float] = None,
         trail_ratio: Optional[float] = None,
         override_lock_profit_pct: Optional[float] = None,
+        atr_buffer_pct: Optional[float] = None,
     ) -> Optional[Dict[str, float]]:
         """Arm Gate protection immediately once trailing TP is activated.
 
@@ -122,11 +123,11 @@ class GateOrderTradeSafetyMixin:
         effective_profit_pct = self._gate_conservative_profit_pct(
             position, current_profit_pct
         )
-        extra_kw = (
-            {"override_lock_profit_pct": override_lock_profit_pct}
-            if override_lock_profit_pct is not None
-            else {}
-        )
+        extra_kw = {}
+        if override_lock_profit_pct is not None:
+            extra_kw["override_lock_profit_pct"] = override_lock_profit_pct
+        if atr_buffer_pct is not None:
+            extra_kw["atr_buffer_pct"] = atr_buffer_pct
         target = super()._protective_stop_target(
             position,
             current_profit_pct=effective_profit_pct,

@@ -82,7 +82,7 @@ def disaster_order(order, bot=None):
 def _journal_protection(bot, role, row, intent):
     update = getattr(bot, '_journal_update', None)
     if callable(update):
-        reason = '灾难止损' if role == 'hard' else '盈利保护止损'
+        reason = {'hard': '灾难止损', 'rebound': '深层保本退出'}.get(role, '盈利保护止损')
         update('order', row, 'protective_exit', reason, intent['client'], intent['price'], conditional=True)
 
 
@@ -153,10 +153,11 @@ def matches(order, spec, *, require_open=True):
     trigger = raw.get('trigger') or {}
     initial = raw.get('initial') or {}
     long = spec['side'] == 'long'
+    above = long if spec.get('take_profit') is True else not long
     if not (order.get('id') and (not require_open or str(order.get('status') or 'open').lower() == 'open')
             and order.get('reduceOnly') is True
             and order.get('side') == ('sell' if long else 'buy')
-            and str(trigger.get('rule')) == ('2' if long else '1')
+            and str(trigger.get('rule')) == ('1' if above else '2')
             and str(trigger.get('price_type')) == str({'last_price': 0, 'mark_price': 1, 'index_price': 2}[spec['reference']])):
         return False
     try:
@@ -233,7 +234,7 @@ def settle_pending(bot, role, orders):
 
 def _submit(bot, role, spec, position):
     intent = dict(spec, symbol=bot.symbol, created_at=time.time(),
-                  client='t-martin-' + ('hs-' if role == 'hard' else 'ps-') + uuid.uuid4().hex[:15])
+                  client='t-martin-' + {'hard': 'hs-', 'profit': 'ps-', 'rebound': 'be-'}[role] + uuid.uuid4().hex[:15])
     prepare = getattr(bot.exchange, 'prepare_submission', None)
     if callable(prepare):
         prepare(intent, conditional=True, symbol=bot.symbol)
@@ -241,10 +242,17 @@ def _submit(bot, role, spec, position):
     deadline = getattr(bot.exchange, 'submission_deadline', None)
     try:
         with deadline(intent) if callable(deadline) else nullcontext():
-            row = bot.exchange.place_position_stop_loss(
-                bot.symbol, hold_side=spec['side'], trigger_price=spec['price'],
-                trigger_type=spec['reference'], execute_price=spec['execute'],
-                client_oid=intent['client'], position=position)
+            if role == 'rebound':
+                row = bot.exchange.create_trigger_order(
+                    bot.symbol, 'sell' if spec['side'] == 'long' else 'buy',
+                    spec['amount'], spec['price'], None, 'last_price', 'market',
+                    {'reduceOnly': True, 'clientOrderId': intent['client']},
+                    trigger_direction='take_profit')
+            else:
+                row = bot.exchange.place_position_stop_loss(
+                    bot.symbol, hold_side=spec['side'], trigger_price=spec['price'],
+                    trigger_type=spec['reference'], execute_price=spec['execute'],
+                    client_oid=intent['client'], position=position)
     except Exception as exc:
         if definitely_unsent(exc) or definite_rejection(exc):
             _save_intent(bot, role, None)
@@ -328,6 +336,45 @@ def reconcile_hard(bot, position):
     except Exception as exc:
         print(f"🛑 Gate 硬止损覆盖待确认，暂停新增仓位: {exc}")
         return 'unknown'
+
+
+def reconcile_rebound(bot, position, price):
+    """Use the same intent, readback and ownership proofs as the hard stop."""
+    with bot.action_lock:
+        if bot._exit_in_progress.is_set():
+            return
+        orders = bot.exchange.fetch_open_orders(bot.symbol)
+        if not has_cover(bot, position, orders):
+            raise RuntimeError('unconfirmed hard cover')
+        spec = dict(side=position['side'], amount=float(position['contracts']), price=price,
+                    reference='last_price', execute=0., take_profit=True)
+        pending = settle_pending(bot, 'rebound', orders)
+        if pending:
+            _save_intent(bot, 'rebound', None)
+        existing = [row for row in orders if _known_receipt(bot, row, 'rebound')]
+        current = next((o for o in existing if matches(o, spec)), None)
+        if not current:
+            # An ID that vanished may have fired. Resolve it before another POST.
+            known = {str(row['id']) for row in existing}
+            for oid, receipt in list(bot.state.server_stop_receipts.items()):
+                if receipt.get('role') != 'rebound' or oid in known:
+                    continue
+                if not _terminal(bot, receipt, 'rebound'):
+                    raise RuntimeError('rebound status unknown')
+                forget_receipt(bot, oid)
+                raise RuntimeError('refresh position after completed rebound order')
+            last = bot._live_price_from_ws(None, allow_rest=True)
+            if not (0 < last < math.inf) or (last >= price if spec['side'] == 'long' else last <= price):
+                # A take-profit trigger on the wrong side would be rejected.
+                # The existing trailing and emergency exit paths stay active.
+                raise RuntimeError('rebound trigger unavailable or already crossed')
+            current, _ = _submit(bot, 'rebound', spec, position)
+            _save_intent(bot, 'rebound', None)
+            print(f"🎯 深层保本条件单已核实，{spec['side']} 触发价 {price:.2f} 数量 {spec['amount']}")
+        for old in existing:
+            if str(old['id']) != str(current['id']):
+                bot.exchange.cancel_position_stop_loss(bot.symbol, order_id=str(old['id']))
+                forget_receipt(bot, old['id'])
 
 
 def flat_intents_settled(bot):

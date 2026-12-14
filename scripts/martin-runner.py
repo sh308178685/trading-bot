@@ -28,5 +28,7 @@ class MartinBot(GateOrderTradeSafetyMixin, core.MartinBot):
 
 
 if __name__ == "__main__":
+    if (ROOT / "data" / "martin.paused").exists():
+        raise SystemExit("Martin paused by operator (data/martin.paused)")
     core.configure_runtime_logging()
     MartinBot().main()

@@ -69,7 +69,7 @@ from trading.entry_submission import EntrySubmissionMixin
 from trading.submission_outcome import insufficient_funds_rejection
 from trading.exit_limit import trailing_limit
 from trading.ledger import normalize_ledger_entry
-from trading import breakout_guard, disaster_stop, pending_maker
+from trading import breakout_guard, disaster_stop, pending_maker, drawdown_guard, trend_take_profit
 from trading.fill_journal import FillJournal
 from trading.entry_gate_anchor import gate_anchor_fields, restore_gate_anchor
 
@@ -356,6 +356,7 @@ class RuntimeState:
     cycle_first_client_oid: str = ""
     cycle_breakout_anchor: Optional[dict] = None
     cycle_maker_guard: Optional[dict] = None
+    drawdown: Optional[dict] = None
     maker_reentry_after: dict = field(default_factory=dict)
     last_fill_order_id: str = ""
     last_fill_amount: float = 0.0
@@ -404,6 +405,17 @@ class MartinBot(EntrySubmissionMixin):
                 for pk, pv in prof_data.items():
                     if pk != 'description':
                         self.config[pk] = pv
+        self.drawdown_guard_enabled = drawdown_guard.configured(self.config)
+        self.trend_tp_enabled = (self.drawdown_guard_enabled
+                                 and self.config.get('trend_tp_enabled', True) is True)
+        self._trend_tp_wait = None
+        # 顺势首仓：至少留 N×5m ATR 回撤呼吸空间（锁利不低于保底净利），RSI 狂热/贴墙时自动关闭
+        self.trend_layer1_atr_trail_enabled = (self.drawdown_guard_enabled
+                                               and self.config.get('trend_layer1_atr_trail_enabled', True) is True)
+        self.trend_layer1_atr_trail_multiplier = min(max(float(
+            self.config.get('trend_layer1_atr_trail_multiplier', 1.0) or 0.0), 0.0), 2.0)
+        self.trend_layer1_atr_profit_floor_pct = max(float(
+            self.config.get('trend_layer1_atr_profit_floor_pct', 0.0045) or 0.0), 0.0032)
         self.runtime_file = ROOT / 'data' / 'martin-runtime.json'
         self.live_snapshot_file = ROOT / 'data' / 'martin-live.json'
 
@@ -1221,6 +1233,66 @@ class MartinBot(EntrySubmissionMixin):
             self._save_runtime_state()
         return current
 
+    def _layer1_trend_context(self, context) -> bool:
+        """顺势首仓（PHASE1 第1层、非逆势）判定：结构墙临时收紧与 ATR 呼吸空间只对其生效。"""
+        if not context:
+            return False
+        try:
+            layer = int(getattr(self.state, 'layer', 1) or 1)
+            ctx_layer = int(context.get('layer', layer) or layer)
+        except (TypeError, ValueError):
+            return False
+        return (
+            layer == 1 and ctx_layer == 1
+            and str(getattr(self.state, 'phase', 'PHASE1') or 'PHASE1').upper() == 'PHASE1'
+            and context.get('counter_trend', True) is False
+        )
+
+    def _resolve_active_trail_ratio(self, context, trail_ratio: float) -> float:
+        """贴墙临时收紧只作用于当次判断，不写入粘性回撤比例。
+
+        顺势首仓只把未经结构调整的基础回撤比例做“只紧不松”落盘，贴墙收紧/真空放宽
+        按当次结构动态叠加：位上反弹提前锁利，穿透结构墙后立即恢复原回撤空间。
+        RSI 狂热收紧、逆势/多层仓位仍沿用原有永久收紧逻辑。
+        """
+        st = (context or {}).get('structure_tp') or {}
+        base = self._safe_float((context or {}).get('base_trail_ratio'), 0.0)
+        candidate = self._safe_float(trail_ratio, 0.0)
+        if (base > 0 and candidate > 0 and self._layer1_trend_context(context)
+                and not st.get('rsi_climax_tightened')):
+            persisted = self._tighten_active_trail_ratio(base)
+            return min(max(persisted * candidate / base, 0.01), 0.95)
+        return self._tighten_active_trail_ratio(trail_ratio)
+
+    def _trend_layer1_atr_drawdown_pct(self, context, current_price: float = 0.0) -> float:
+        """顺势首仓最小回撤呼吸空间：N×5m ATR 折算为 ROE；贴墙或 RSI 狂热时返回 0。"""
+        if not getattr(self, 'trend_layer1_atr_trail_enabled', False):
+            return 0.0
+        if not self._layer1_trend_context(context):
+            return 0.0
+        st = context.get('structure_tp') or {}
+        if st.get('active') or st.get('rsi_climax_tightened'):
+            return 0.0
+        atr = self._safe_float(context.get('atr'), 0.0)
+        price = self._safe_float(current_price, 0.0) or self._safe_float(context.get('current_price'), 0.0)
+        mult = self._safe_float(getattr(self, 'trend_layer1_atr_trail_multiplier', 1.0), 1.0)
+        lev = max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
+        if atr <= 0 or price <= 0 or mult <= 0:
+            return 0.0
+        return min(atr / price * lev * mult, 0.015)
+
+    def _trend_layer1_atr_profit_floor(self) -> float:
+        """ATR 呼吸空间下的保底锁利（ROE），至少覆盖双边手续费。"""
+        fee_floor = (
+            2.0 * max(self._safe_float(getattr(self, 'fee_rate', 0.0005), 0.0005), 0.0)
+            * max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0) + 0.0002
+        )
+        return max(
+            self._safe_float(getattr(self, 'trend_layer1_atr_profit_floor_pct', 0.0045), 0.0045),
+            fee_floor,
+            0.0032,
+        )
+
     def _mark_state_sync_required(self, reason: str) -> None:
         reason_text = str(reason or '').strip() or 'unknown'
         if not self._state_sync_required or reason_text != self._state_sync_reason:
@@ -1450,6 +1522,7 @@ class MartinBot(EntrySubmissionMixin):
         best_profit_pct: Optional[float] = None,
         trail_ratio: Optional[float] = None,
         override_lock_profit_pct: Optional[float] = None,
+        atr_buffer_pct: Optional[float] = None,
     ) -> Optional[Dict[str, float]]:
         entry_price = self._position_entry_price(position)
         if entry_price <= 0:
@@ -1499,6 +1572,15 @@ class MartinBot(EntrySubmissionMixin):
                     locked_profit_pct,
                     max(best_profit - min_abs_dd, 0.0032),
                 )
+            # 顺势首仓 ATR 呼吸空间：服务端保护单与软件回撤线同步放宽，但不低于保底净利
+            atr_buf = self._safe_float(atr_buffer_pct, 0.0) if atr_buffer_pct is not None else 0.0
+            if atr_buf > 0:
+                atr_floor = self._trend_layer1_atr_profit_floor()
+                if best_profit > atr_floor:
+                    locked_profit_pct = min(
+                        locked_profit_pct,
+                        max(best_profit - atr_buf, atr_floor),
+                    )
         if current_profit_pct is not None:
             current_profit = self._safe_float(current_profit_pct, 0.0)
             if not math.isfinite(current_profit) or current_profit <= 0:
@@ -1805,6 +1887,7 @@ class MartinBot(EntrySubmissionMixin):
         trail_ratio: Optional[float] = None,
         force: bool = False,
         override_lock_profit_pct: Optional[float] = None,
+        atr_buffer_pct: Optional[float] = None,
     ) -> bool:
         if not self.protective_stop_enabled or self._exit_in_progress.is_set():
             return False
@@ -1846,6 +1929,7 @@ class MartinBot(EntrySubmissionMixin):
                     best_profit_pct=best_profit_pct,
                     trail_ratio=trail_ratio,
                     override_lock_profit_pct=override_lock_profit_pct,
+                    **({'atr_buffer_pct': atr_buffer_pct} if atr_buffer_pct else {}),
                 )
                 if not target:
                     return False
@@ -3249,7 +3333,15 @@ class MartinBot(EntrySubmissionMixin):
         return max(entry_price, trigger_price)
 
     def _breakout_add_blocked(self, position, *, defer_boundary=False) -> Optional[bool]:
-        return breakout_guard.add_blocked(self, position, defer_boundary=defer_boundary)
+        # 5m 风控状态始终评估并落盘（首仓放量破位止损 / 4层起保本预挂依赖它）；
+        # 但前三层(PHASE1)不因逆势或假突破暂停/撤销第2、3层补仓，接满进入 PHASE2 才启用。
+        risk = drawdown_guard.hold(self, position, defer_boundary)
+        breakout = breakout_guard.add_blocked(self, position, defer_boundary=defer_boundary)
+        if not drawdown_guard.in_phase2(self):
+            breakout = False
+        if risk is True or breakout is True:
+            return True
+        return None if risk is None or breakout is None else False
 
     def _build_add_order_plan(
         self,
@@ -4193,7 +4285,7 @@ class MartinBot(EntrySubmissionMixin):
                         and order.get('symbol') == self.symbol and order.get('side') == entry_side
                         and order.get('reduceOnly') is False and self._is_owned_entry_order(order)
                         and not self._is_exit_protection(order)):
-                    print(f"⏸ 突破条件待恢复，定向撤销第{self.state.pending_layer}层加仓余单 {order_id}")
+                    print(f"⏸ 补仓条件待恢复，定向撤销第{self.state.pending_layer}层加仓余单 {order_id}")
                     self._cancel_entry_orders([order])
                 return True
             # An already filled part remains in the position. Capture its size change
@@ -4771,6 +4863,7 @@ class MartinBot(EntrySubmissionMixin):
             counter_trend=is_counter_trend,
             phase=current_phase,
         )
+        base_trail_ratio = trail_ratio
         try:
             activate_pct, trail_ratio, structure_tp_info = self._structure_tp_adjust_values(
                 effective_side,
@@ -4831,12 +4924,16 @@ class MartinBot(EntrySubmissionMixin):
             'layer': effective_layer,
             'activate_pct': activate_pct,
             'trail_ratio': trail_ratio,
+            'base_trail_ratio': base_trail_ratio,
             'recent_high': recent_high,
             'recent_low': recent_low,
             'atr_multiplier': atr_multiplier,
             'trail_price': trail_price,
             'trail_desc': trail_desc,
             'structure_tp': structure_tp_info,
+            'tp_trend': (trend_take_profit.trend(
+                df, effective_side, self.leverage, self.trailing_activation_min_pct, time.time()
+            ) if getattr(self, 'trend_tp_enabled', False) and effective_layer == 1 else None),
         }
 
     def _live_mark_price_from_ws(self, position: Optional[Dict[str, Any]] = None) -> float:
@@ -5026,6 +5123,7 @@ class MartinBot(EntrySubmissionMixin):
                 cycle_first_client_oid=str(raw.get('cycle_first_client_oid') or ''),
                 cycle_breakout_anchor=raw.get('cycle_breakout_anchor'),
                 cycle_maker_guard=raw.get('cycle_maker_guard'),
+                drawdown=raw.get('drawdown') if isinstance(raw.get('drawdown'), dict) else None,
                 maker_reentry_after=raw.get('maker_reentry_after') or {},
                 last_fill_order_id=raw.get('last_fill_order_id', ""),
                 last_fill_amount=raw.get('last_fill_amount', 0.0),
@@ -5368,6 +5466,8 @@ class MartinBot(EntrySubmissionMixin):
             'structure_tp_zone_atr_multiplier': self.structure_tp_zone_atr_multiplier,
             'structure_tp_drawdown_multiplier': self.structure_tp_drawdown_multiplier,
             'structure_tp_trail_ratio_floor': self.structure_tp_trail_ratio_floor,
+            'drawdown_guard_enabled': getattr(self, 'drawdown_guard_enabled', False),
+            'trend_tp_confirmation_sec': (trend_take_profit.WINDOW if getattr(self, 'trend_tp_enabled', False) else 0),
             'transport': (stream or {}).get('transport', 'rest'),
         }
         try:
@@ -6545,6 +6645,22 @@ class MartinBot(EntrySubmissionMixin):
                 else:
                     live_position = latest_position
 
+                if reason == drawdown_guard.EARLY_EXIT and (
+                        self.state.pending_entry_order_id or self.state.pending_entry_client_oid):
+                    # PHASE1 不再提前撤第2层补仓单：此处已撤单，先证明零成交、清理跟踪，再严格复核后平仓。
+                    if not drawdown_guard.same_position(self, latest_position):
+                        print("⏸ 首仓破位止损：撤补仓单后仓位已变化，放弃本次止损")
+                        return False
+                    outcome = self._resolve_missing_pending_entry_order(latest_position)
+                    if outcome not in {'canceled_zero_fill', 'known_terminal'}:
+                        print(f"⏸ 首仓破位止损：补仓单撤销结果待确认({outcome})，暂缓平仓")
+                        return False
+                    self._clear_pending_entry_tracking(
+                        clear_unresolved_order_id=self.state.pending_entry_order_id or self.state.unresolved_fill_order_id,
+                    )
+                if reason == drawdown_guard.EARLY_EXIT and not drawdown_guard.early_valid(self, latest_position):
+                    print("⏸ 首仓破位止损复核未通过，等待新仓位同步")
+                    return False
                 if not live_position:
                     return self._finalize_full_exit(reason="未检测到持仓")
 
@@ -9239,6 +9355,7 @@ class MartinBot(EntrySubmissionMixin):
             self._risk_stop_event.wait(self.ws_risk_check_interval)
 
     def _ws_risk_step(self):
+        sampled = time.monotonic()
         if self._exit_in_progress.is_set():
             return
         if self.state.bot_state != "IN_STRATEGY" or not self.state.position_side:
@@ -9291,13 +9408,15 @@ class MartinBot(EntrySubmissionMixin):
 
         # activated 是当前持仓周期内的粘性状态。即使后续指标上下文缺失、
         # 配置阈值变化或利润回落，也必须继续执行回撤保护。
-        trail_ratio = self._tighten_active_trail_ratio(trail_ratio)
+        trail_ratio = self._resolve_active_trail_ratio(context, trail_ratio)
+        atr_dd = self._trend_layer1_atr_drawdown_pct(context, live_price)
         self._arm_protective_stop(
             position,
             current_profit_pct=current_profit_pct,
             best_profit_pct=best_profit_pct,
             trail_ratio=trail_ratio,
             reason="WS移动止盈激活",
+            **({'atr_buffer_pct': atr_dd} if atr_dd > 0 else {}),
         )
 
         current_price = live_price or self._safe_float(
@@ -9342,8 +9461,14 @@ class MartinBot(EntrySubmissionMixin):
                 max_drawdown = max(max_drawdown, min(min_abs_dd, best_profit_pct - lock_floor))
             if cfg_lock_floor > 0 and best_profit_pct > cfg_lock_floor:
                 max_drawdown = min(max_drawdown, best_profit_pct - cfg_lock_floor)
+        if atr_dd > 0:
+            atr_floor = self._trend_layer1_atr_profit_floor()
+            if best_profit_pct > atr_floor:
+                max_drawdown = max(max_drawdown, min(atr_dd, best_profit_pct - atr_floor))
 
-        if best_profit_pct > 0 and drawdown >= max_drawdown:
+        if trend_take_profit.should_exit(
+            self, position, context, best_profit_pct, current_profit_pct, max_drawdown, sampled
+        ):
             print(
                 f"🔴 WS回撤保护触发: 回撤 {drawdown*100:.2f}% "
                 f">= {max_drawdown*100:.2f}%（当前收益 {current_profit_pct*100:.2f}%）"
@@ -9368,6 +9493,7 @@ class MartinBot(EntrySubmissionMixin):
             self._execute_exit_pipeline("WS ATR止盈触发，执行总平仓", position)
 
     def check_trailing_tp(self, position):
+        sampled = time.monotonic()
         self._poll_exit_reason = None
         try:
             contracts = self._safe_float(position.get('contracts', 0))
@@ -9400,7 +9526,7 @@ class MartinBot(EntrySubmissionMixin):
             activate_pct = context['activate_pct'] if context else fallback_activate_pct
             trail_ratio = context['trail_ratio'] if context else fallback_trail_ratio
             if self.state.activated:
-                trail_ratio = self._tighten_active_trail_ratio(trail_ratio)
+                trail_ratio = self._resolve_active_trail_ratio(context, trail_ratio)
             context_text = (
                 f"ADX={context['adx']:.1f} 波动率={context['volatility_pct']*100:.2f}%"
                 if context
@@ -9431,7 +9557,8 @@ class MartinBot(EntrySubmissionMixin):
                     f"（历史峰值 {self.state.best_profit_pct*100:.2f}% 仅供展示）"
                 )
                 return False
-            trail_ratio = self._tighten_active_trail_ratio(trail_ratio)
+            trail_ratio = self._resolve_active_trail_ratio(context, trail_ratio)
+            atr_dd = self._trend_layer1_atr_drawdown_pct(context, current_price)
 
             self._clear_wick_prearm(remote=True, quiet=True)
             self._arm_protective_stop(
@@ -9440,6 +9567,7 @@ class MartinBot(EntrySubmissionMixin):
                 best_profit_pct=best_profit_pct,
                 trail_ratio=trail_ratio,
                 reason="轮询移动止盈激活",
+                **({'atr_buffer_pct': atr_dd} if atr_dd > 0 else {}),
             )
 
             # 回撤保护
@@ -9481,7 +9609,13 @@ class MartinBot(EntrySubmissionMixin):
                         max_drawdown = max(max_drawdown, min(min_abs_dd, best_profit_pct - lock_floor))
                     if cfg_lock_floor > 0 and best_profit_pct > cfg_lock_floor:
                         max_drawdown = min(max_drawdown, best_profit_pct - cfg_lock_floor)
-                if drawdown >= max_drawdown:
+                if atr_dd > 0:
+                    atr_floor = self._trend_layer1_atr_profit_floor()
+                    if best_profit_pct > atr_floor:
+                        max_drawdown = max(max_drawdown, min(atr_dd, best_profit_pct - atr_floor))
+                if trend_take_profit.should_exit(
+                    self, position, context, best_profit_pct, current_profit_pct, max_drawdown, sampled
+                ):
                     print(
                         f"🔴 回撤保护触发: 回撤 {drawdown*100:.2f}% "
                         f">= {max_drawdown*100:.2f}%（当前收益 {current_profit_pct*100:.2f}%）"
@@ -9700,6 +9834,7 @@ class MartinBot(EntrySubmissionMixin):
                     self.state.layer = 1
                     self.state.pending_layer = 1
                     self.state.initial_balance = equity
+                    self.state.drawdown = None
                     self.state.best_profit_pct = 0.0
                     self.state.trailing_peak_profit_pct = None
                     self.state.active_trailing_drawdown_ratio = 0.0
@@ -10605,6 +10740,15 @@ class MartinBot(EntrySubmissionMixin):
         print(f"  Phase1 层数/倍率: {self.phase1_max_layers} / {self.phase1_layer_multipliers}")
         print(f"  Phase2 额外层数/倍率: {self.phase2_extra_layers} / {self.phase2_layer_multipliers}")
         print(f"  总最大层数: {self.max_layers}")
+        if getattr(self, 'drawdown_guard_enabled', False):
+            print("  马丁三级风控已启用 | PHASE2起逆势暂停补仓(前3层不撤单) | 首仓放量破位止损 | 4层起逆势保本预挂")
+        if getattr(self, 'trend_layer1_atr_trail_enabled', False):
+            print(
+                f"  顺势首仓ATR呼吸空间已启用 | {self.trend_layer1_atr_trail_multiplier:g}×5m ATR"
+                f" | 保底锁利 {self.trend_layer1_atr_profit_floor_pct*100:.2f}% ROE | 贴墙临时收紧破位即释放"
+            )
+        if getattr(self, 'trend_tp_enabled', False):
+            print(f"  顺势首仓回撤确认已启用 | {trend_take_profit.WINDOW:g} 秒 | 峰值最大回吐 {trend_take_profit.MAX_GIVEBACK:.0%}")
         print(
             f"  动态移动止盈范围: {self.trailing_activation_min_pct*100:.2f}%"
             f" ~ {self.trailing_activation_max_pct*100:.2f}%"
@@ -10829,7 +10973,8 @@ class MartinBot(EntrySubmissionMixin):
                                 self._suspend_unprotected_adds()
                                 time.sleep(self.loop_interval)
                                 continue
-                            if self._hold_breakout_adds(position):
+                            adds_held = self._hold_breakout_adds(position)
+                            if drawdown_guard.manage(self, position) or adds_held:
                                 self._write_live_snapshot(force=False, include_market=True)
                                 time.sleep(self.loop_interval)
                                 continue
