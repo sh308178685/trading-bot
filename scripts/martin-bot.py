@@ -409,13 +409,13 @@ class MartinBot(EntrySubmissionMixin):
         self.trend_tp_enabled = (self.drawdown_guard_enabled
                                  and self.config.get('trend_tp_enabled', True) is True)
         self._trend_tp_wait = None
-        # 顺势首仓：至少留 N×5m ATR 回撤呼吸空间（锁利不低于保底净利），RSI 狂热/贴墙时自动关闭
+        # 顺势首仓：至少留 N×5m ATR 回撤呼吸空间（锁利不低于保底净利），RSI 狂热时自动关闭；贴墙仅作用于软件侧
         self.trend_layer1_atr_trail_enabled = (self.drawdown_guard_enabled
                                                and self.config.get('trend_layer1_atr_trail_enabled', True) is True)
         self.trend_layer1_atr_trail_multiplier = min(max(float(
-            self.config.get('trend_layer1_atr_trail_multiplier', 1.0) or 0.0), 0.0), 2.0)
+            self.config.get('trend_layer1_atr_trail_multiplier', 1.4) or 0.0), 0.0), 2.5)
         self.trend_layer1_atr_profit_floor_pct = max(float(
-            self.config.get('trend_layer1_atr_profit_floor_pct', 0.0045) or 0.0), 0.0032)
+            self.config.get('trend_layer1_atr_profit_floor_pct', 0.0032) or 0.0), 0.0032)
         self.runtime_file = ROOT / 'data' / 'martin-runtime.json'
         self.live_snapshot_file = ROOT / 'data' / 'martin-live.json'
 
@@ -1264,22 +1264,38 @@ class MartinBot(EntrySubmissionMixin):
             return min(max(persisted * candidate / base, 0.01), 0.95)
         return self._tighten_active_trail_ratio(trail_ratio)
 
-    def _trend_layer1_atr_drawdown_pct(self, context, current_price: float = 0.0) -> float:
-        """顺势首仓最小回撤呼吸空间：N×5m ATR 折算为 ROE；贴墙或 RSI 狂热时返回 0。"""
+    def _server_protective_trail_ratio(self, context, trail_ratio: float) -> float:
+        """Gate 服务端保护单只紧不松：贴墙临时收紧不传给服务端单，避免蹭一下结构区就把保护单永久锁死。"""
+        st = (context or {}).get('structure_tp') or {}
+        if (self._layer1_trend_context(context) and st.get('active')
+                and not st.get('rsi_climax_tightened')):
+            persisted = self._safe_float(getattr(self.state, 'active_trailing_drawdown_ratio', 0.0), 0.0)
+            if persisted > 0:
+                return max(persisted, self._safe_float(trail_ratio, persisted))
+        return trail_ratio
+
+    def _trend_layer1_atr_drawdown_pct(
+        self,
+        context,
+        current_price: float = 0.0,
+        *,
+        ignore_wall: bool = False,
+    ) -> float:
+        """顺势首仓最小回撤呼吸空间：N×5m ATR 折算为 ROE；RSI 狂热（以及软件侧贴墙）时返回 0。"""
         if not getattr(self, 'trend_layer1_atr_trail_enabled', False):
             return 0.0
         if not self._layer1_trend_context(context):
             return 0.0
         st = context.get('structure_tp') or {}
-        if st.get('active') or st.get('rsi_climax_tightened'):
+        if st.get('rsi_climax_tightened') or (not ignore_wall and st.get('active')):
             return 0.0
         atr = self._safe_float(context.get('atr'), 0.0)
         price = self._safe_float(current_price, 0.0) or self._safe_float(context.get('current_price'), 0.0)
-        mult = self._safe_float(getattr(self, 'trend_layer1_atr_trail_multiplier', 1.0), 1.0)
+        mult = self._safe_float(getattr(self, 'trend_layer1_atr_trail_multiplier', 1.4), 1.4)
         lev = max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0)
         if atr <= 0 or price <= 0 or mult <= 0:
             return 0.0
-        return min(atr / price * lev * mult, 0.015)
+        return min(atr / price * lev * mult, 0.022)
 
     def _trend_layer1_atr_profit_floor(self) -> float:
         """ATR 呼吸空间下的保底锁利（ROE），至少覆盖双边手续费。"""
@@ -1288,7 +1304,7 @@ class MartinBot(EntrySubmissionMixin):
             * max(self._safe_float(getattr(self, 'leverage', 1.0), 1.0), 1.0) + 0.0002
         )
         return max(
-            self._safe_float(getattr(self, 'trend_layer1_atr_profit_floor_pct', 0.0045), 0.0045),
+            self._safe_float(getattr(self, 'trend_layer1_atr_profit_floor_pct', 0.0032), 0.0032),
             fee_floor,
             0.0032,
         )
@@ -9410,13 +9426,15 @@ class MartinBot(EntrySubmissionMixin):
         # 配置阈值变化或利润回落，也必须继续执行回撤保护。
         trail_ratio = self._resolve_active_trail_ratio(context, trail_ratio)
         atr_dd = self._trend_layer1_atr_drawdown_pct(context, live_price)
+        server_trail_ratio = self._server_protective_trail_ratio(context, trail_ratio)
+        server_atr_dd = self._trend_layer1_atr_drawdown_pct(context, live_price, ignore_wall=True)
         self._arm_protective_stop(
             position,
             current_profit_pct=current_profit_pct,
             best_profit_pct=best_profit_pct,
-            trail_ratio=trail_ratio,
+            trail_ratio=server_trail_ratio,
             reason="WS移动止盈激活",
-            **({'atr_buffer_pct': atr_dd} if atr_dd > 0 else {}),
+            **({'atr_buffer_pct': server_atr_dd} if server_atr_dd > 0 else {}),
         )
 
         current_price = live_price or self._safe_float(
@@ -9559,15 +9577,17 @@ class MartinBot(EntrySubmissionMixin):
                 return False
             trail_ratio = self._resolve_active_trail_ratio(context, trail_ratio)
             atr_dd = self._trend_layer1_atr_drawdown_pct(context, current_price)
+            server_trail_ratio = self._server_protective_trail_ratio(context, trail_ratio)
+            server_atr_dd = self._trend_layer1_atr_drawdown_pct(context, current_price, ignore_wall=True)
 
             self._clear_wick_prearm(remote=True, quiet=True)
             self._arm_protective_stop(
                 position,
                 current_profit_pct=current_profit_pct,
                 best_profit_pct=best_profit_pct,
-                trail_ratio=trail_ratio,
+                trail_ratio=server_trail_ratio,
                 reason="轮询移动止盈激活",
-                **({'atr_buffer_pct': atr_dd} if atr_dd > 0 else {}),
+                **({'atr_buffer_pct': server_atr_dd} if server_atr_dd > 0 else {}),
             )
 
             # 回撤保护
